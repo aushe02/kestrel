@@ -32,6 +32,33 @@ WHERE table_schema = COALESCE(?, DATABASE())
   AND table_name = ?
 ORDER BY ordinal_position";
 
+/// Describes the table behind an editable result.
+///
+/// Parameters are the database and table name.
+pub const EDIT_TABLE: &str = "\
+SELECT t.table_type, COALESCE(e.transactions, 'NO') = 'YES'
+FROM information_schema.tables t
+LEFT JOIN information_schema.engines e ON e.engine = t.engine
+WHERE t.table_schema = ? AND t.table_name = ?";
+
+/// Lists the columns of the table behind an editable result.
+///
+/// Parameters are the database and table name.
+pub const EDIT_COLUMNS: &str = "\
+SELECT table_name, column_name, data_type, column_type, is_nullable, extra
+FROM information_schema.columns
+WHERE table_schema = ? AND table_name = ?
+ORDER BY ordinal_position";
+
+/// Lists the primary key columns of the table behind an editable result.
+///
+/// Parameters are the database and table name. This is not joined to [`EDIT_COLUMNS`], because
+/// MariaDB then reads the indexes of every database.
+pub const EDIT_KEY: &str = "\
+SELECT table_name, column_name, seq_in_index
+FROM information_schema.statistics
+WHERE table_schema = ? AND table_name = ? AND index_name = 'PRIMARY'";
+
 /// Converts a catalog `table_type` to the kind shown in the explorer.
 pub fn table_kind(table_type: &str) -> &'static str {
     match table_type {

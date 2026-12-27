@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- MySQL and MariaDB: edit result cells inline and submit them in one transaction, with the same preview, conflict check, and production confirmation as PostgreSQL and SQL Server. Results are editable when they come from a single table with a primary key and a transactional engine such as InnoDB. As with PostgreSQL, the conflict check skips `FLOAT`, `DOUBLE`, and MySQL `JSON` columns.
 - macOS: a standard menu bar (Kestrel, File, Edit, View, Window), `Cmd+Q`, `Cmd+H`, `Cmd+M`, `Cmd+W` to close the active tab, and an app icon in the packaged `.app`.
 - Reopen the last closed tab with `Ctrl+Shift+T` (`Cmd+Shift+T` on macOS). SQL consoles come back with their text and do not run it. Terminal, log, resource and diagram tabs are not reopened.
 - `Ctrl+1` to `Ctrl+8` (`Cmd` on macOS) select a tab by position, and `Ctrl+9` selects the last tab.
