@@ -103,17 +103,9 @@ jobs:
           if-no-files-found: error
 
   build-macos:
-    name: macOS (${{ matrix.arch }})
+    name: macOS (aarch64 + x86_64)
     runs-on: macos-latest
     needs: verify-version
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: aarch64
-            target: aarch64-apple-darwin
-          - arch: x86_64
-            target: x86_64-apple-darwin
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -121,33 +113,42 @@ jobs:
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          key: macos-${{ matrix.arch }}
+          key: macos-universal
 
-      - name: Build Kestrel (dist profile)
-        run: cargo build --profile dist -p kestrel --target ${{ matrix.target }}
+      - name: Build Kestrel for macOS aarch64 (dist profile)
+        run: cargo build --profile dist -p kestrel --target aarch64-apple-darwin
 
-      - name: Package macOS .app and .dmg
+      - name: Build Kestrel for macOS x86_64 (dist profile)
+        run: cargo build --profile dist -p kestrel --target x86_64-apple-darwin
+
+      - name: Package and sign macOS .app and .dmg
         env:
           RAW_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}
-          ARCH: ${{ matrix.arch }}
-          TARGET: ${{ matrix.target }}
         run: |
+          set -euo pipefail
           VER="${RAW_TAG#v}"
           VER="${VER%%-*}"
           [ -n "$VER" ] || VER="0.1.0"
 
-          APP_DIR="dist/Kestrel.app"
-          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
-          cp "target/$TARGET/dist/kestrel" "$APP_DIR/Contents/MacOS/kestrel"
-          chmod +x "$APP_DIR/Contents/MacOS/kestrel"
-          cp crates/app/assets/kestrel.icns "$APP_DIR/Contents/Resources/kestrel.icns"
+          package_macos() {
+            local ARCH="$1"
+            local TARGET="$2"
+            local STAGE_ROOT="dist/${ARCH}"
+            local APP_DIR="${STAGE_ROOT}/Kestrel.app"
+            local DMG_STAGE="${STAGE_ROOT}/dmg-stage"
 
-          cat > "$APP_DIR/Contents/Info.plist" <<EOF
+            rm -rf "$STAGE_ROOT"
+            mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+            cp "target/$TARGET/dist/kestrel" "$APP_DIR/Contents/MacOS/kestrel"
+            chmod +x "$APP_DIR/Contents/MacOS/kestrel"
+            cp crates/app/assets/kestrel.icns "$APP_DIR/Contents/Resources/kestrel.icns"
+
+            cat > "$APP_DIR/Contents/Info.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -176,35 +177,48 @@ jobs:
           </plist>
           EOF
 
-          # Ad-hoc signature over the whole bundle. Without it macOS can report downloaded copies as damaged.
-          codesign --force --sign - "$APP_DIR"
+            # Ad-hoc signature over the whole bundle. Without it macOS can report downloaded copies as damaged.
+            codesign --force --sign - "$APP_DIR"
 
-          DMG_STAGE="dist/dmg-stage"
-          mkdir -p "$DMG_STAGE"
-          cp -R "$APP_DIR" "$DMG_STAGE/Kestrel.app"
-          ln -s /Applications "$DMG_STAGE/Applications"
+            mkdir -p "$DMG_STAGE"
+            cp -R "$APP_DIR" "$DMG_STAGE/Kestrel.app"
+            ln -s /Applications "$DMG_STAGE/Applications"
 
-          hdiutil create -volname "Kestrel" \
-            -srcfolder "$DMG_STAGE" \
-            -fs HFS+ \
-            -size 256m \
-            -ov -format UDZO \
-            "dist/kestrel-macos-${ARCH}.dmg"
+            hdiutil create -volname "Kestrel" \
+              -srcfolder "$DMG_STAGE" \
+              -fs HFS+ \
+              -size 256m \
+              -ov -format UDZO \
+              "dist/kestrel-macos-${ARCH}.dmg"
+          }
 
-      - name: Verify app signature inside the .dmg
-        env:
-          ARCH: ${{ matrix.arch }}
+          package_macos aarch64 aarch64-apple-darwin
+          package_macos x86_64 x86_64-apple-darwin
+
+      - name: Verify app signatures inside the .dmg archives
         run: |
-          MOUNT_DIR="$(mktemp -d)"
-          hdiutil attach "dist/kestrel-macos-${ARCH}.dmg" -nobrowse -readonly -mountpoint "$MOUNT_DIR"
-          trap 'hdiutil detach "$MOUNT_DIR" || true' EXIT
-          codesign --verify --deep --strict --verbose=2 "$MOUNT_DIR/Kestrel.app"
+          set -euo pipefail
+          for ARCH in aarch64 x86_64; do
+            (
+              MOUNT_DIR="$(mktemp -d)"
+              hdiutil attach "dist/kestrel-macos-${ARCH}.dmg" -nobrowse -readonly -mountpoint "$MOUNT_DIR"
+              trap 'hdiutil detach "$MOUNT_DIR" || hdiutil detach -force "$MOUNT_DIR" || true' EXIT
+              codesign --verify --deep --strict --verbose=2 "$MOUNT_DIR/Kestrel.app"
+            )
+          done
 
-      - name: Upload macOS asset
+      - name: Upload macOS aarch64 asset
         uses: actions/upload-artifact@v4
         with:
-          name: kestrel-macos-${{ matrix.arch }}
-          path: dist/kestrel-macos-${{ matrix.arch }}.dmg
+          name: kestrel-macos-aarch64
+          path: dist/kestrel-macos-aarch64.dmg
+          if-no-files-found: error
+
+      - name: Upload macOS x86_64 asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: kestrel-macos-x86_64
+          path: dist/kestrel-macos-x86_64.dmg
           if-no-files-found: error
 
   build-linux:
