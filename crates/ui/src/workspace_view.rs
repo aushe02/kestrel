@@ -648,6 +648,10 @@ pub struct WorkspaceView {
     demo_sql_connection: Option<Uuid>,
     /// Periodic 60s stale session directory sweep while external terminals were launched.
     external_sweep_task: Option<Task<()>>,
+    /// Center panel that was clicked, opened or selected last, with the tab group it was in.
+    last_center_panel: Option<(PanelId, NodeId)>,
+    /// Mouse press shared with the tab groups.
+    dock_press: crate::dock_skin::PressState,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -690,8 +694,33 @@ impl WorkspaceView {
                 let _ = workspace.update(cx, |this, cx| this.close_tab(panel_id, window, cx));
             },
         );
-        let dock_area =
-            crate::dock_skin::dock_area("kestrel-main-dock", Some(1), on_close, window, cx);
+        let workspace = cx.weak_entity();
+        let on_click: crate::dock_skin::ClickPanel =
+            Rc::new(move |panel_id, dragged_from, _, cx| {
+                let workspace = workspace.clone();
+                // The click may select or move a tab, which the dock applies one effect later. Reading
+                // the group before that would pass through the old tab and reset Copilot.
+                cx.defer(move |cx| {
+                    cx.defer(move |cx| {
+                        let _ = workspace.update(cx, |this, cx| {
+                            let group = panel_group(this.dock_area.read(cx), panel_id);
+                            if dragged_from.is_none() || group != dragged_from {
+                                this.on_center_panel_used(panel_id, cx);
+                            }
+                        });
+                    });
+                });
+            });
+        let dock_press = crate::dock_skin::PressState::default();
+        let dock_area = crate::dock_skin::dock_area(
+            "kestrel-main-dock",
+            Some(1),
+            on_close,
+            on_click,
+            dock_press.clone(),
+            window,
+            cx,
+        );
 
         let mut subscriptions = Vec::new();
 
@@ -869,6 +898,8 @@ impl WorkspaceView {
             demo_terminal_request: None,
             demo_sql_connection: None,
             external_sweep_task: None,
+            last_center_panel: None,
+            dock_press,
             focus_handle,
             _subscriptions: subscriptions,
         }
@@ -889,8 +920,8 @@ impl WorkspaceView {
         self.copilot.clone()
     }
 
-    /// Collects every center tab in visual order and the active panel of the focused or first
-    /// populated tab group.
+    /// Collects every center tab in visual order and the active panel of the focused, zoomed, last
+    /// used or first populated tab group, in that order of preference.
     fn center_tabs(&self, window: Option<&Window>, cx: &App) -> (Vec<PanelId>, Option<PanelId>) {
         let area = self.dock_area.read(cx);
         let Some(tree) = area.layout(DockPlacement::Center) else {
@@ -900,6 +931,7 @@ impl WorkspaceView {
         let mut panels_in_order = Vec::new();
         let mut focused_active = None;
         let mut zoomed_active = None;
+        let mut last_active = None;
         let mut first_active = None;
         tree.root().walk(&mut |node| {
             let PaneRef::Tabs { panels, active_ix } = node.kind() else {
@@ -913,6 +945,12 @@ impl WorkspaceView {
             if zoomed == Some(node.id()) {
                 zoomed_active = active;
             }
+            if let Some((panel_id, group)) = self.last_center_panel
+                && (panels.contains(&panel_id) || (last_active.is_none() && group == node.id()))
+            {
+                // The group stands in for a panel that was closed.
+                last_active = active;
+            }
             if focused_active.is_none()
                 && let Some(window) = window
                 && panels.iter().any(|panel_id| {
@@ -925,7 +963,10 @@ impl WorkspaceView {
         });
         (
             panels_in_order,
-            focused_active.or(zoomed_active).or(first_active),
+            focused_active
+                .or(zoomed_active)
+                .or(last_active)
+                .or(first_active),
         )
     }
 
@@ -964,6 +1005,21 @@ impl WorkspaceView {
         } else {
             // Log, resource and diagram viewers are not persisted in v1.
             None
+        }
+    }
+
+    /// Remembers the center panel in use, which the dock does not report between tab groups.
+    fn on_center_panel_used(&mut self, panel_id: PanelId, cx: &mut Context<Self>) {
+        // A click on a close button arrives after its panel is gone.
+        let Some(group) = panel_group(self.dock_area.read(cx), panel_id) else {
+            return;
+        };
+        let previous = self.center_tabs(None, cx).1;
+        self.last_center_panel = Some((panel_id, group));
+        if self.center_tabs(None, cx).1 != previous {
+            self.sync_copilot_context(cx);
+            self.mark_session_dirty(cx);
+            cx.notify();
         }
     }
 
@@ -2126,7 +2182,12 @@ impl WorkspaceView {
     }
 
     /// Selects a dock tab, zooming out first when its group is hidden behind a zoomed one.
-    fn select_dock_panel(&self, panel_id: PanelId, window: &mut Window, cx: &mut Context<Self>) {
+    fn select_dock_panel(
+        &mut self,
+        panel_id: PanelId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.dock_area.update(cx, |area, cx| {
             let hidden = area
                 .zoomed_group()
@@ -2136,15 +2197,17 @@ impl WorkspaceView {
             }
             area.select_panel(panel_id, window, cx);
         });
+        self.on_center_panel_used(panel_id, cx);
     }
 
     /// Adds a panel to the center region, zooming out first when its group would be hidden.
     fn add_center_panel(
-        &self,
+        &mut self,
         panel_view: Arc<dyn BasePanelView>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let panel_id = panel_view.panel_id(cx);
         self.dock_area.update(cx, |area, cx| {
             let hidden = area
                 .zoomed_group()
@@ -2154,9 +2217,11 @@ impl WorkspaceView {
             }
             area.add_panel_view(panel_view, DockPlacement::Center, None, window, cx);
         });
+        self.last_center_panel =
+            panel_group(self.dock_area.read(cx), panel_id).map(|group| (panel_id, group));
     }
 
-    fn select_connection_panel(&self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+    fn select_connection_panel(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let Some(panel_id) = self
             .consoles
             .most_recent(id)
@@ -3475,6 +3540,7 @@ impl WorkspaceView {
                     }
                 }
                 SqlPanelEvent::Activated => this.consoles.touch(console_key),
+                SqlPanelEvent::ResultsRequested => this.on_center_panel_used(panel_id, cx),
                 SqlPanelEvent::TitleChanged => {
                     this.dock_area.update(cx, |_, cx| cx.notify());
                 }
@@ -4167,6 +4233,8 @@ impl WorkspaceView {
             .and_then(|group| active_panel_in_group(self.dock_area.read(cx), group))
             .or_else(|| self.center_tabs(Some(window), cx).1);
         if let Some(next) = next {
+            // The closed tab may have had the focus while another group was in use.
+            self.on_center_panel_used(next, cx);
             self.focus_center_tab(next, window, cx);
         }
     }
@@ -5647,9 +5715,26 @@ impl WorkspaceView {
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let dock_press = self.dock_press.clone();
 
         v_flex()
             .id("kestrel-workspace")
+            // The first child sees every press before the tab groups do. A listener on this element
+            // would miss presses on controls that occlude it.
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, (), window, _| {
+                        window.on_mouse_event(move |_: &MouseDownEvent, phase, _, _| {
+                            if phase == DispatchPhase::Capture {
+                                dock_press.clear();
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_0(),
+            )
             .size_full()
             .bg(islands::canvas(cx))
             .text_color(theme.foreground)
@@ -5695,8 +5780,8 @@ mod tests {
     use std::time::Duration;
 
     use async_trait::async_trait;
-    use gpui_kit::component::Root;
-    use gpui_kit::component::dock::{DockPlacement, Panel as _};
+    use gpui_kit::component::dock::{DockPlacement, Panel as _, PanelId};
+    use gpui_kit::component::{Placement, Root};
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext, px};
     use kestrel_core::{
@@ -5722,7 +5807,7 @@ mod tests {
 
     use super::{
         OpenPanel, PanelFlavor, ResourceRoute, SessionPhase, WorkspaceView,
-        connection_parameters_changed, is_sql_kind, panel_flavor_for, route_resource,
+        connection_parameters_changed, is_sql_kind, panel_flavor_for, panel_group, route_resource,
     };
     use crate::connections::ConnectionStatus;
     use crate::explorer::ExplorerEvent;
@@ -8036,6 +8121,530 @@ mod tests {
             vcx.debug_bounds("sql-editor-pane").is_none(),
             "the external result split replaces the standalone editor pane wrapper"
         );
+    }
+
+    /// Opens one console per connection and moves the second into its own group on the right.
+    fn open_split_consoles(
+        workspace: &Entity<WorkspaceView>,
+        vcx: &mut VisualTestContext,
+        first: Uuid,
+        second: Uuid,
+    ) -> [(Entity<SqlPanel>, PanelId); 2] {
+        let consoles = [first, second].map(|id| {
+            open_new_console(workspace, vcx, id, None);
+            render_workspace(vcx);
+            workspace.read_with(vcx, |this, _| {
+                let entry = this.consoles.most_recent(id).expect("console is open");
+                (entry.value.panel.clone(), entry.value.panel_id)
+            })
+        });
+        // Give the first console a taller result pane, so the painted island tells them apart.
+        let split_state = consoles[0].0.read_with(vcx, |panel, _| panel.split_state());
+        vcx.update(|window, cx| {
+            split_state.update(cx, |state, cx| state.resize_panel(0, px(200.), window, cx));
+        });
+        split_beside(
+            workspace,
+            vcx,
+            consoles[0].1,
+            Placement::Right,
+            consoles[1].1,
+        );
+        consoles
+    }
+
+    /// Moves `panel_id` into its own group next to the group holding `beside`.
+    fn split_beside(
+        workspace: &Entity<WorkspaceView>,
+        vcx: &mut VisualTestContext,
+        beside: PanelId,
+        placement: Placement,
+        panel_id: PanelId,
+    ) {
+        vcx.update(|window, cx| {
+            let dock_area = workspace.read(cx).dock_area.clone();
+            dock_area.update(cx, |area, cx| {
+                let group = panel_group(area, beside).expect("the panel is docked");
+                area.split_at(group, panel_id, placement, window, cx);
+            });
+        });
+        render_workspace(vcx);
+    }
+
+    /// Clicks into the left or right half of the split center.
+    fn click_group(vcx: &mut VisualTestContext, right: bool) {
+        let center = vcx
+            .debug_bounds("center-island")
+            .expect("the center island is painted");
+        let mut position = center.center();
+        let offset = center.size.width / 4.;
+        position.x += if right { offset } else { -offset };
+        vcx.simulate_click(position, gpui_kit::Modifiers::default());
+        render_workspace(vcx);
+    }
+
+    /// Asserts that the painted result island belongs to `shown` and not to `other`.
+    #[track_caller]
+    fn assert_result_pane_of(
+        vcx: &mut VisualTestContext,
+        shown: &Entity<SqlPanel>,
+        other: &Entity<SqlPanel>,
+    ) {
+        let island = vcx
+            .debug_bounds("sql-result-pane")
+            .expect("a SQL result pane is painted")
+            .size
+            .height;
+        let [shown, other] = [shown, other]
+            .map(|panel| panel.read_with(vcx, |panel, cx| panel.split_state().read(cx).sizes()[1]));
+        assert!(
+            (shown - other).abs() > px(20.),
+            "the two consoles need distinct result heights, got {shown:?} and {other:?}"
+        );
+        assert!(
+            (island - shown).abs() < px(10.),
+            "expected the result pane that is {shown:?} tall, not {other:?}; painted {island:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn split_consoles_show_the_result_pane_of_the_group_in_use(cx: &mut TestAppContext) {
+        let profiles = vec![test_profile("local"), test_profile("reports")];
+        let ids = [profiles[0].id, profiles[1].id];
+        let (workspace, vcx) = build_workspace(cx, profiles);
+        let [(first, first_id), (second, second_id)] =
+            open_split_consoles(&workspace, vcx, ids[0], ids[1]);
+
+        click_group(vcx, false);
+        assert_result_pane_of(vcx, &first, &second);
+
+        click_group(vcx, true);
+        assert_result_pane_of(vcx, &second, &first);
+        let snapshot = workspace.read_with(vcx, |this, cx| this.snapshot_session(cx));
+        assert_eq!(snapshot.active_tab, Some(1), "the tab in use is saved");
+        assert_eq!(
+            workspace.read_with(vcx, |this, cx| this.active_copilot_context(cx).1),
+            Some(ids[1]),
+            "Copilot follows the console in use"
+        );
+
+        // Selecting text in the right editor and releasing over the left one is not a click.
+        let center = vcx
+            .debug_bounds("center-island")
+            .expect("the center island is painted");
+        let offset = gpui_kit::point(center.size.width / 4., px(0.));
+        let (left, right) = (center.center() - offset, center.center() + offset);
+        vcx.update(|window, cx| window.drag(right, left, cx));
+        render_workspace(vcx);
+        assert_result_pane_of(vcx, &second, &first);
+
+        // Buttons do not take focus, so a toolbar click has to switch the pane on its own.
+        click_group(vcx, false);
+        assert_result_pane_of(vcx, &first, &second);
+        let run = vcx
+            .debug_bounds("sql-run")
+            .expect("the run button is painted")
+            .center();
+        let center = vcx
+            .debug_bounds("center-island")
+            .expect("the center island is painted")
+            .center();
+        assert!(run.x > center.x, "the button belongs to the right group");
+        vcx.simulate_click(run, gpui_kit::Modifiers::default());
+        render_workspace(vcx);
+        assert_result_pane_of(vcx, &second, &first);
+
+        // The click left the keyboard in the left editor. Other shortcuts keep the right group in
+        // use, and running a query from the keyboard switches back.
+        vcx.simulate_keystrokes("ctrl-shift-x");
+        render_workspace(vcx);
+        assert_result_pane_of(vcx, &second, &first);
+        vcx.simulate_click(run, gpui_kit::Modifiers::default());
+        render_workspace(vcx);
+        assert_result_pane_of(vcx, &second, &first);
+        vcx.simulate_keystrokes(crate::shortcuts::RUN_QUERY);
+        render_workspace(vcx);
+        assert_result_pane_of(vcx, &first, &second);
+
+        // Enter and Space activate a focused tab without a mouse press on its group. Toolbar
+        // clicks in the other group leave the focus on the tab.
+        let center = vcx
+            .debug_bounds("center-island")
+            .expect("the center island is painted");
+        let left_tab = gpui_kit::point(center.left() + px(40.), center.top() + px(17.));
+        for key in ["enter", "space"] {
+            vcx.simulate_click(left_tab, gpui_kit::Modifiers::default());
+            render_workspace(vcx);
+            vcx.simulate_click(run, gpui_kit::Modifiers::default());
+            render_workspace(vcx);
+            assert_result_pane_of(vcx, &second, &first);
+            // Unlike `simulate_keystrokes`, this also releases the key, which is what activates.
+            vcx.update(|window, cx| window.press(key, cx));
+            render_workspace(vcx);
+            assert_result_pane_of(vcx, &first, &second);
+        }
+
+        // A press on the close button that is released beside it selects the tab.
+        vcx.simulate_click(run, gpui_kit::Modifiers::default());
+        render_workspace(vcx);
+        assert_result_pane_of(vcx, &second, &first);
+        let close = vcx
+            .update(|window, _| window.find_all(("close-tab", 0usize)))
+            .into_iter()
+            .map(|button| button.bounds())
+            .find(|bounds| bounds.center().x < center.center().x)
+            .expect("the left tab has a close button");
+        let inside = gpui_kit::point(close.left() + px(0.5), close.center().y);
+        let beside = gpui_kit::point(close.left() - px(1.), close.center().y);
+        let modifiers = gpui_kit::Modifiers::default();
+        vcx.simulate_mouse_down(inside, gpui_kit::MouseButton::Left, modifiers);
+        vcx.simulate_mouse_up(beside, gpui_kit::MouseButton::Left, modifiers);
+        render_workspace(vcx);
+        assert_result_pane_of(vcx, &first, &second);
+
+        // Object info opens in the result pane as well.
+        click_group(vcx, false);
+        vcx.simulate_click(run, gpui_kit::Modifiers::default());
+        render_workspace(vcx);
+        assert_result_pane_of(vcx, &second, &first);
+        vcx.simulate_keystrokes("alt-f1");
+        render_workspace(vcx);
+        assert_result_pane_of(vcx, &first, &second);
+        click_group(vcx, true);
+
+        // Focus outside the dock keeps the last console's results in place.
+        vcx.update(|window, cx| {
+            let handle = workspace.read(cx).focus_handle.clone();
+            handle.focus(window, cx);
+        });
+        render_workspace(vcx);
+        assert_result_pane_of(vcx, &second, &first);
+
+        // Selecting a tab from code moves the result pane even without focus.
+        vcx.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.select_dock_panel(first_id, window, cx));
+        });
+        render_workspace(vcx);
+        assert_result_pane_of(vcx, &first, &second);
+
+        click_group(vcx, true);
+        vcx.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.close_tab(second_id, window, cx));
+        });
+        render_workspace(vcx);
+        assert_eq!(
+            workspace.read_with(vcx, |this, cx| this.center_tabs(None, cx).1),
+            Some(first_id),
+            "closing the tracked console falls back to the remaining one"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_dragged_tab_becomes_the_one_in_use(cx: &mut TestAppContext) {
+        let profiles = ["local", "reports", "live"].map(test_profile);
+        let ids = profiles.each_ref().map(|profile| profile.id);
+        let (workspace, vcx) = build_workspace(cx, profiles.to_vec());
+        let [first, second, third] = ids.map(|id| {
+            open_new_console(&workspace, vcx, id, None);
+            workspace.read_with(vcx, |this, _| {
+                let entry = this.consoles.most_recent(id).expect("console is open");
+                entry.value.panel_id
+            })
+        });
+        render_workspace(vcx);
+        let center = vcx
+            .debug_bounds("center-island")
+            .expect("the center island is painted");
+        let tab_y = center.top() + px(17.);
+        let left_tab = gpui_kit::point(center.left() + px(40.), tab_y);
+        let right_tab = gpui_kit::point(center.center().x + px(40.), tab_y);
+        let left_edge = gpui_kit::point(center.left() + px(20.), center.center().y);
+        let left_middle =
+            gpui_kit::point(center.left() + center.size.width / 4., center.center().y);
+        let right_edge = gpui_kit::point(center.right() - px(20.), center.center().y);
+        let drag = |vcx: &mut VisualTestContext, from, to| {
+            vcx.update(|window, cx| window.drag(from, to, cx));
+            render_workspace(vcx);
+            workspace.read_with(vcx, |this, cx| this.center_tabs(None, cx))
+        };
+
+        // An inactive tab is dragged out of its own group.
+        assert_eq!(
+            drag(vcx, left_tab, right_edge),
+            (vec![second, third, first], Some(first))
+        );
+        // It is dropped beside another group, which is not a click on the panel shown there.
+        assert_eq!(
+            drag(vcx, right_tab, left_edge),
+            (vec![first, second, third], Some(first))
+        );
+        // A drag that ends outside the tab groups is forgotten with the next press, so text
+        // dragged in from there does not select the tab.
+        let outside = gpui_kit::point(center.left() / 2., center.center().y);
+        let right_middle =
+            gpui_kit::point(center.right() - center.size.width / 4., center.center().y);
+        drag(vcx, right_tab, outside);
+        assert_eq!(
+            drag(vcx, outside, right_middle),
+            (vec![first, second, third], Some(first))
+        );
+        // The same goes for a press on a control that hides the workspace below it from the mouse.
+        let toggle = vcx
+            .update(|window, _| window.find("titlebar-toggle-sidebar").bounds())
+            .center();
+        drag(vcx, right_tab, outside);
+        assert_eq!(
+            drag(vcx, toggle, right_middle),
+            (vec![first, second, third], Some(first))
+        );
+        // The zoom button of the other group does not accept the tab, so nothing is used.
+        let zoom = vcx
+            .update(|window, _| window.find_all("dock-zoom-toggle"))
+            .into_iter()
+            .map(|button| button.bounds().center())
+            .find(|position| position.x < center.center().x)
+            .expect("the left group has a zoom button");
+        assert_eq!(
+            drag(vcx, right_tab, zoom),
+            (vec![first, second, third], Some(first))
+        );
+        // A tab joins the other group and is closed there, which leaves that group in use.
+        assert_eq!(
+            drag(vcx, right_tab, left_middle),
+            (vec![first, second, third], Some(second))
+        );
+        vcx.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.close_tab(second, window, cx));
+        });
+        render_workspace(vcx);
+        assert_eq!(
+            workspace.read_with(vcx, |this, cx| this.center_tabs(None, cx)),
+            (vec![first, third], Some(first))
+        );
+    }
+
+    #[gpui_kit::test]
+    fn switching_and_closing_tabs_stays_in_the_group_in_use(cx: &mut TestAppContext) {
+        let mut profiles = ["local", "spare", "extra", "reports", "live"].map(test_profile);
+        profiles[4].environment = Environment::Prod;
+        let ids = profiles.each_ref().map(|profile| profile.id);
+        let (workspace, vcx) = build_workspace(cx, profiles.to_vec());
+        let [local, spare, extra, reports, live] = ids.map(|id| {
+            open_new_console(&workspace, vcx, id, None);
+            workspace.read_with(vcx, |this, _| {
+                let entry = this.consoles.most_recent(id).expect("console is open");
+                entry.value.panel_id
+            })
+        });
+        // The left group holds "local". The right group shows "live", the production console.
+        split_beside(&workspace, vcx, live, Placement::Left, local);
+        click_group(vcx, false);
+        let copilot = workspace.read_with(vcx, |this, _| this.copilot());
+        vcx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                let prompt = Some("Explain this".to_string());
+                this.open_copilot_for_focus(AgentFocus::General, prompt, window, cx);
+            });
+        });
+        wait_for_copilot_prompt(&copilot, vcx, "Explain this");
+        settle_copilot_animation(vcx);
+        render_workspace(vcx);
+
+        let center = vcx
+            .debug_bounds("center-island")
+            .expect("the center island is painted");
+        let first_right_tab = gpui_kit::point(center.center().x + px(40.), center.top() + px(17.));
+        let active = |vcx: &mut VisualTestContext| {
+            workspace.read_with(vcx, |this, cx| this.center_tabs(None, cx).1)
+        };
+        // Closing background tabs there, with the middle button or the close button, is not a use.
+        let modifiers = gpui_kit::Modifiers::default();
+        vcx.simulate_mouse_down(first_right_tab, gpui_kit::MouseButton::Middle, modifiers);
+        vcx.simulate_mouse_up(first_right_tab, gpui_kit::MouseButton::Middle, modifiers);
+        render_workspace(vcx);
+        let close = vcx
+            .update(|window, _| window.find_all(("close-tab", 0usize)))
+            .into_iter()
+            .map(|button| button.bounds().center())
+            .find(|position| position.x > center.center().x)
+            .expect("the right group has a close button");
+        vcx.simulate_click(close, modifiers);
+        render_workspace(vcx);
+        workspace.read_with(vcx, |this, cx| {
+            let dock = this.dock_area.read(cx);
+            assert!(dock.panel(spare).is_none() && dock.panel(extra).is_none());
+        });
+        assert_eq!(active(vcx), Some(local));
+
+        vcx.simulate_click(first_right_tab, gpui_kit::Modifiers::default());
+        render_workspace(vcx);
+        assert_eq!(active(vcx), Some(reports));
+        assert!(
+            copilot.read_with(vcx, |panel, _| !panel.turns().is_empty()),
+            "passing over the production tab must not reset the conversation"
+        );
+
+        click_group(vcx, true);
+        assert_eq!(active(vcx), Some(reports));
+        vcx.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.close_tab(reports, window, cx));
+        });
+        render_workspace(vcx);
+        assert_eq!(active(vcx), Some(live), "the group in use keeps its place");
+    }
+
+    /// Asserts that keyboard focus, the result pane and the last used console agree on one tab.
+    #[track_caller]
+    fn assert_console_in_use(
+        workspace: &Entity<WorkspaceView>,
+        vcx: &mut VisualTestContext,
+        expected: PanelId,
+    ) {
+        let (focused, shown, recent) = workspace.update_in(vcx, |this, window, cx| {
+            let focused = this
+                .consoles
+                .iter()
+                .find(|entry| entry.value.panel.read(cx).editor_focused(window, cx))
+                .map(|entry| entry.value.panel_id);
+            let recent = this.consoles.most_recent_any();
+            (
+                focused,
+                this.center_tabs(None, cx).1,
+                recent.map(|entry| entry.value.panel_id),
+            )
+        });
+        assert_eq!(focused, Some(expected), "keyboard focus");
+        assert_eq!(shown, Some(expected), "result pane");
+        assert_eq!(recent, Some(expected), "last used console");
+    }
+
+    /// Opens `count` consoles of one connection in a single group, in tab order.
+    fn open_console_tabs(
+        workspace: &Entity<WorkspaceView>,
+        vcx: &mut VisualTestContext,
+        id: Uuid,
+        count: usize,
+    ) -> Vec<PanelId> {
+        for _ in 0..count {
+            open_new_console(workspace, vcx, id, None);
+        }
+        render_workspace(vcx);
+        workspace.read_with(vcx, |this, cx| this.center_tabs(None, cx).0)
+    }
+
+    #[gpui_kit::test]
+    fn close_shortcut_moves_the_result_pane_with_the_focus(cx: &mut TestAppContext) {
+        let profile = test_profile("local");
+        let id = profile.id;
+        let (workspace, vcx) = build_workspace(cx, vec![profile]);
+        // Focus events only reach an active window.
+        vcx.update(|window, _| window.activate_window());
+        let tabs = open_console_tabs(&workspace, vcx, id, 3);
+        split_beside(&workspace, vcx, tabs[0], Placement::Right, tabs[2]);
+        workspace.update_in(vcx, |this, window, cx| this.select_tab(1, window, cx));
+        render_workspace(vcx);
+        assert_console_in_use(&workspace, vcx, tabs[1]);
+
+        // A toolbar click uses the right group but leaves the keyboard in the left one.
+        let run = vcx
+            .debug_bounds("sql-run")
+            .expect("the run button is painted")
+            .center();
+        vcx.simulate_click(run, gpui_kit::Modifiers::default());
+        render_workspace(vcx);
+        assert_eq!(
+            workspace.read_with(vcx, |this, cx| this.center_tabs(None, cx).1),
+            Some(tabs[2])
+        );
+
+        vcx.update(|window, cx| window.dispatch_action(Box::new(CloseTab), cx));
+        render_workspace(vcx);
+        assert_eq!(
+            workspace.read_with(vcx, |this, cx| this.center_tabs(None, cx).0),
+            [tabs[0], tabs[2]]
+        );
+        assert_console_in_use(&workspace, vcx, tabs[0]);
+    }
+
+    #[gpui_kit::test]
+    fn closing_the_last_tab_of_a_group_keeps_focus_and_result_pane_together(
+        cx: &mut TestAppContext,
+    ) {
+        let profile = test_profile("local");
+        let id = profile.id;
+        let (workspace, vcx) = build_workspace(cx, vec![profile]);
+        // Focus events only reach an active window.
+        vcx.update(|window, _| window.activate_window());
+        let tabs = open_console_tabs(&workspace, vcx, id, 4);
+        for (beside, moved) in [(0, 1), (1, 2), (2, 3)] {
+            split_beside(&workspace, vcx, tabs[beside], Placement::Right, tabs[moved]);
+        }
+        workspace.update_in(vcx, |this, window, cx| this.select_tab(1, window, cx));
+        render_workspace(vcx);
+        assert_console_in_use(&workspace, vcx, tabs[1]);
+
+        vcx.update(|window, cx| window.dispatch_action(Box::new(CloseTab), cx));
+        render_workspace(vcx);
+        assert_console_in_use(&workspace, vcx, tabs[0]);
+    }
+
+    #[gpui_kit::test]
+    fn reopening_a_tab_in_a_split_layout_shows_its_result_pane(cx: &mut TestAppContext) {
+        let profiles = vec![test_profile("local"), test_profile("reports")];
+        let ids = [profiles[0].id, profiles[1].id];
+        let (workspace, vcx) = build_workspace(cx, profiles);
+        // Focus events only reach an active window.
+        vcx.update(|window, _| window.activate_window());
+        let [(_, first_id), (_, second_id)] = open_split_consoles(&workspace, vcx, ids[0], ids[1]);
+        open_new_console(&workspace, vcx, ids[0], None);
+        render_workspace(vcx);
+        let extra = workspace.read_with(vcx, |this, _| {
+            this.consoles.most_recent(ids[0]).unwrap().value.panel_id
+        });
+        assert_console_in_use(&workspace, vcx, extra);
+
+        vcx.update(|window, cx| window.dispatch_action(Box::new(CloseTab), cx));
+        render_workspace(vcx);
+        assert_console_in_use(&workspace, vcx, first_id);
+
+        // Reopen while the other group is in use.
+        click_group(vcx, true);
+        assert_console_in_use(&workspace, vcx, second_id);
+        vcx.update(|window, cx| window.dispatch_action(Box::new(ReopenClosedTab), cx));
+        render_workspace(vcx);
+        let reopened = workspace.read_with(vcx, |this, _| {
+            this.consoles.most_recent(ids[0]).unwrap().value.panel_id
+        });
+        assert!(![first_id, second_id, extra].contains(&reopened));
+        assert_console_in_use(&workspace, vcx, reopened);
+        workspace.read_with(vcx, |this, cx| {
+            assert_eq!(this.active_copilot_context(cx).1, Some(ids[0]));
+            let snapshot = this.snapshot_session(cx);
+            assert_eq!((snapshot.tabs.len(), snapshot.active_tab), (3, Some(1)));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn number_shortcuts_move_the_result_pane_between_split_groups(cx: &mut TestAppContext) {
+        let profiles = vec![test_profile("local"), test_profile("reports")];
+        let ids = [profiles[0].id, profiles[1].id];
+        let (workspace, vcx) = build_workspace(cx, profiles);
+        // Focus events only reach an active window.
+        vcx.update(|window, _| window.activate_window());
+        let [(first, first_id), (second, second_id)] =
+            open_split_consoles(&workspace, vcx, ids[0], ids[1]);
+
+        for (shortcut, left) in [(0, true), (1, false), (0, true), (8, false)] {
+            vcx.update(|window, cx| window.press(crate::shortcuts::SELECT_TAB[shortcut], cx));
+            render_workspace(vcx);
+            if left {
+                assert_console_in_use(&workspace, vcx, first_id);
+                assert_result_pane_of(vcx, &first, &second);
+            } else {
+                assert_console_in_use(&workspace, vcx, second_id);
+                assert_result_pane_of(vcx, &second, &first);
+            }
+        }
     }
 
     #[gpui_kit::test]
