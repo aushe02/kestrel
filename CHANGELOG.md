@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-28
+
 ### Added
 
 - MySQL and MariaDB: edit result cells inline and submit them in one transaction, with the same preview, conflict check, and production confirmation as PostgreSQL and SQL Server. Results are editable when they come from a single table with a primary key and a transactional engine such as InnoDB. As with PostgreSQL, the conflict check skips `FLOAT`, `DOUBLE`, and MySQL `JSON` columns.
@@ -76,7 +78,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Multi-OS release builds for Windows (x86_64), macOS (Apple Silicon and Intel), and Linux (x86_64 and ARM64) with `SHA256SUMS.txt`.
 - Offline demo mode (`--demo` and `KESTREL_DEMO_VIEW`) with sample data for every supported service.
 
-[Unreleased]: https://github.com/sequester0/kestrel/compare/v0.2.0...main
+[Unreleased]: https://github.com/sequester0/kestrel/compare/v0.2.1...main
+[0.2.1]: https://github.com/sequester0/kestrel/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/sequester0/kestrel/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/sequester0/kestrel/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/sequester0/kestrel/compare/v0.1.0...v0.1.1
