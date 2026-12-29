@@ -171,6 +171,14 @@ impl ServiceKind {
         matches!(self, Self::Redis | Self::MongoDb)
     }
 
+    /// Whether a credentials profile may omit the password.
+    ///
+    /// Redis servers may run without `requirepass`, and MongoDB supports unauthenticated
+    /// connections when no username is supplied, so both allow an empty password.
+    pub fn allows_empty_password(self) -> bool {
+        matches!(self, Self::Redis | Self::MongoDb)
+    }
+
     /// Authentication methods this service kind accepts.
     pub fn supported_auth(self) -> &'static [AuthKind] {
         match self {
@@ -944,6 +952,17 @@ mod tests {
         for kind in ServiceKind::ALL {
             assert_eq!(
                 kind.allows_empty_username(),
+                matches!(kind, ServiceKind::Redis | ServiceKind::MongoDb),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_empty_password_for_redis_and_mongodb_only() {
+        for kind in ServiceKind::ALL {
+            assert_eq!(
+                kind.allows_empty_password(),
                 matches!(kind, ServiceKind::Redis | ServiceKind::MongoDb),
                 "{kind:?}"
             );

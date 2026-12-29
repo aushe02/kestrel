@@ -596,8 +596,14 @@ impl ResourceProvider for RedisProvider {
 /// Maps a driver error to the closest [`CoreError`] variant.
 fn map_redis_error(context: &str, err: redis::RedisError) -> CoreError {
     let message = format!("{context}: {err}");
+    let is_auth_error = err.kind() == redis::ErrorKind::AuthenticationFailed
+        || matches!(err.code(), Some("NOAUTH") | Some("WRONGPASS"))
+        // Non-zero `SELECT` failures surface as a plain `AUTH` error with the code dropped.
+        || message.contains("Authentication required");
+    if is_auth_error {
+        return CoreError::Auth(message);
+    }
     match err.kind() {
-        redis::ErrorKind::AuthenticationFailed => CoreError::Auth(message),
         redis::ErrorKind::Io | redis::ErrorKind::Client => CoreError::Connection(message),
         redis::ErrorKind::InvalidClientConfig => CoreError::Internal(message),
         _ => CoreError::Provider(message),
@@ -737,6 +743,71 @@ mod tests {
         let mut postgres = profile(false);
         postgres.kind = ServiceKind::Postgres;
         assert!(!factory.supports(&postgres));
+    }
+
+    fn server_error(line: &str) -> redis::RedisError {
+        let value = redis::parse_redis_value(line.as_bytes()).expect("valid RESP error");
+        let redis::Value::ServerError(server_error) = value else {
+            panic!("expected a server error");
+        };
+        server_error.into()
+    }
+
+    #[test]
+    fn noauth_and_authentication_failures_map_to_auth_errors() {
+        let mapped = map_redis_error(
+            "Redis command failed",
+            server_error("-NOAUTH Authentication required.\r\n"),
+        );
+        assert!(
+            matches!(mapped, CoreError::Auth(ref message) if message.contains("NOAUTH")),
+            "unexpected mapping: {mapped:?}"
+        );
+
+        let err = redis::RedisError::from((
+            redis::ErrorKind::AuthenticationFailed,
+            "authentication failed",
+        ));
+        let mapped = map_redis_error("could not connect to Redis", err);
+        assert!(
+            matches!(mapped, CoreError::Auth(_)),
+            "unexpected mapping: {mapped:?}"
+        );
+    }
+
+    #[test]
+    fn wrongpass_maps_to_an_auth_error() {
+        let mapped = map_redis_error(
+            "Redis command failed",
+            server_error("-WRONGPASS invalid username-password pair\r\n"),
+        );
+        assert!(
+            matches!(mapped, CoreError::Auth(ref message) if message.contains("WRONGPASS")),
+            "unexpected mapping: {mapped:?}"
+        );
+    }
+
+    #[test]
+    fn authentication_required_text_maps_to_an_auth_error() {
+        let err = redis::RedisError::from((redis::ErrorKind::Extension, "Authentication required"));
+        let mapped = map_redis_error("Redis command failed", err);
+        assert!(
+            matches!(mapped, CoreError::Auth(_)),
+            "unexpected mapping: {mapped:?}"
+        );
+    }
+
+    #[test]
+    fn echoed_noauth_text_is_not_misclassified_as_an_auth_error() {
+        let err = redis::RedisError::from((
+            redis::ErrorKind::Server(redis::ServerErrorKind::ResponseError),
+            "NOAUTH appears in this response",
+        ));
+        let mapped = map_redis_error("Redis command failed", err);
+        assert!(
+            matches!(mapped, CoreError::Provider(_)),
+            "unexpected mapping: {mapped:?}"
+        );
     }
 
     #[tokio::test]

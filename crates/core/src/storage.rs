@@ -246,6 +246,23 @@ impl ProfileService {
     /// example after switching from credentials to Windows authentication) the old keyring entry
     /// is deleted once the profile has been persisted.
     pub fn save(&self, profile: ConnectionProfile, new_secret: Option<String>) -> CoreResult<()> {
+        self.save_with_secret_removal(profile, new_secret, false)
+    }
+
+    /// Validates and persists a profile, optionally storing a new secret or removing the stored
+    /// secret when the profile connects without a password.
+    ///
+    /// A typed secret takes precedence over `remove_existing_secret`: when `new_secret` is
+    /// `Some`, the new value is stored and the existing entry is kept. When it is `None` and
+    /// `remove_existing_secret` is true, the secret referenced by the profile is deleted from the
+    /// secret store before the profile is persisted, so a deletion failure never leaves the
+    /// profile pointing at a stale password.
+    pub fn save_with_secret_removal(
+        &self,
+        profile: ConnectionProfile,
+        new_secret: Option<String>,
+        remove_existing_secret: bool,
+    ) -> CoreResult<()> {
         profile.validate()?;
 
         let previous = self
@@ -257,6 +274,13 @@ impl ProfileService {
             .as_ref()
             .and_then(|existing| existing.auth.secret_key().cloned());
         let new_secret_key = profile.auth.secret_key().cloned();
+
+        if remove_existing_secret
+            && new_secret.is_none()
+            && let Some(key) = profile.auth.secret_key()
+        {
+            self.secrets.delete(key)?;
+        }
 
         if let Some(secret) = new_secret
             && let Some(key) = profile.auth.secret_key()
@@ -598,6 +622,52 @@ mod tests {
             service.delete(id),
             Err(CoreError::ProfileNotFound(missing)) if missing == id
         ));
+    }
+
+    #[test]
+    fn save_with_secret_removal_deletes_the_stored_secret() {
+        let store = Arc::new(InMemoryProfileStore::new());
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let service = ProfileService::new(store, secrets.clone());
+
+        let profile = sample_profile("primary");
+        let key = profile.auth.secret_key().unwrap().clone();
+        service
+            .save(profile.clone(), Some("secret".to_string()))
+            .unwrap();
+        assert_eq!(secrets.get(&key).unwrap().as_deref(), Some("secret"));
+
+        service
+            .save_with_secret_removal(profile.clone(), None, true)
+            .unwrap();
+        assert_eq!(secrets.get(&key).unwrap(), None);
+        assert_eq!(service.list().unwrap(), vec![profile.clone()]);
+
+        // Deleting an already missing secret must stay idempotent.
+        service
+            .save_with_secret_removal(
+                ConnectionProfile {
+                    name: "primary-renamed".to_string(),
+                    ..profile
+                },
+                None,
+                true,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn save_with_secret_removal_prefers_a_new_secret() {
+        let store = Arc::new(InMemoryProfileStore::new());
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let service = ProfileService::new(store, secrets.clone());
+
+        let profile = sample_profile("primary");
+        let key = profile.auth.secret_key().unwrap().clone();
+        service
+            .save_with_secret_removal(profile, Some("fresh".to_string()), true)
+            .unwrap();
+        assert_eq!(secrets.get(&key).unwrap().as_deref(), Some("fresh"));
     }
 
     #[test]

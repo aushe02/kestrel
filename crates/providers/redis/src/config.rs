@@ -80,8 +80,9 @@ impl RedisEndpoint {
     /// Resolves the endpoint and credentials of `profile`.
     ///
     /// The profile's default database comes from [`ConnectionProfile::database`] (parsed as a
-    /// `u32`, falling back to `0`). Credentials resolve through `secrets` and an empty user name
-    /// yields password-only authentication.
+    /// `u32`, falling back to `0`). Credentials resolve through `secrets`; an empty user name
+    /// yields password-only authentication, and a missing secret connects without `AUTH` only
+    /// when no ACL user name is configured.
     pub fn from_profile(
         profile: &ConnectionProfile,
         secrets: &dyn SecretStore,
@@ -223,10 +224,14 @@ fn resolve_auth(profile: &ConnectionProfile, secrets: &dyn SecretStore) -> CoreR
             username,
             secret_key,
         } => {
-            let password = secrets
-                .get(secret_key)?
-                .ok_or_else(|| CoreError::SecretNotFound(secret_key.to_string()))?;
-            Ok(RedisAuth::new(Some(username.clone()), Some(password)))
+            let username = username.trim();
+            match secrets.get(secret_key)? {
+                Some(password) => Ok(RedisAuth::new(Some(username.to_string()), Some(password))),
+                None if username.is_empty() => Ok(RedisAuth::new(None, None)),
+                // An ACL user cannot authenticate as the implicit `default` user; only a
+                // username-less profile may connect without a password.
+                None => Err(CoreError::SecretNotFound(secret_key.to_string())),
+            }
         }
         other => Err(CoreError::InvalidProfile(format!(
             "the Redis provider requires username/password authentication, got {}",
@@ -420,11 +425,31 @@ mod tests {
     }
 
     #[test]
-    fn missing_secret_is_reported() {
+    fn missing_secret_with_acl_username_is_reported() {
         let profile = profile("redis.internal", None);
         let secrets = InMemorySecretStore::new();
         let err = RedisEndpoint::from_profile(&profile, &secrets).unwrap_err();
-        assert!(matches!(err, CoreError::SecretNotFound(_)));
+        assert!(matches!(err, CoreError::SecretNotFound(_)), "{err:?}");
+    }
+
+    #[test]
+    fn missing_secret_with_blank_username_connects_without_auth() {
+        let mut profile = profile("redis.internal", None);
+        profile.auth = AuthMethod::Credentials {
+            username: "   ".to_string(),
+            secret_key: SecretKey::for_profile(Uuid::new_v4()),
+        };
+        let secrets = InMemorySecretStore::new();
+        let endpoint = RedisEndpoint::from_profile(&profile, &secrets).expect("no secret required");
+        assert_eq!(endpoint.auth().username, None);
+        assert_eq!(endpoint.auth().password, None);
+        assert!(
+            endpoint
+                .connection_info(0)
+                .redis_settings()
+                .password()
+                .is_none()
+        );
     }
 
     #[test]

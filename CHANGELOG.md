@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Redis and MongoDB: connect without a password. Redis profiles can use no `AUTH` password, and MongoDB profiles connect unauthenticated when the username is empty. Editing a profile can clear a previously saved password from the keyring.
+
 ## [0.2.1] - 2026-12-28
 
 ### Added
