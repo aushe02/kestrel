@@ -26,6 +26,7 @@ pub mod sql_admin;
 pub mod sql_edit;
 pub mod sql_guard;
 pub mod sql_util;
+pub mod ssh;
 pub mod storage;
 pub mod update;
 
@@ -64,7 +65,7 @@ pub use plan::{
 };
 pub use profile::{
     AuthKind, AuthMethod, ConnectionColor, ConnectionProfile, Environment, PROFILE_SCHEMA_VERSION,
-    SecretKey, ServiceKind, TlsMode,
+    SecretKey, ServiceKind, SshAuth, SshTunnel, TlsMode,
 };
 pub use provider::{
     BuildCommit, BuildDetails, BuildParameter, BuildStatus, BuildSummary, CancellationToken,
@@ -104,7 +105,11 @@ pub use sql_util::{
     identifier_at, parse_object_name, quote_ident, quote_mysql_ident, quote_tsql_ident,
     select_preview, select_preview_dialect,
 };
-pub use storage::{InMemoryProfileStore, JsonProfileStore, ProfileService, ProfileStore};
+pub use ssh::{SshHostKey, SshHostKeyStore, SshStage};
+pub use storage::{
+    InMemoryProfileStore, JsonProfileStore, ProfileSecretChanges, ProfileService, ProfileStore,
+    SecretChange,
+};
 pub use update::{
     AppliedUpdate, AvailableUpdate, DownloadProgress, InstallMode, StagedUpdate, UpdateService,
 };

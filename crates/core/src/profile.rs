@@ -163,6 +163,17 @@ impl ServiceKind {
         )
     }
 
+    /// Whether profiles of this kind can be reached through an SSH tunnel.
+    ///
+    /// These are the network database/cache protocols whose providers dial the host and port
+    /// directly. Kubeconfig, HTTP API and URI-based providers are not tunneled this way.
+    pub fn supports_ssh_tunnel(self) -> bool {
+        matches!(
+            self,
+            Self::Postgres | Self::MySql | Self::Mssql | Self::Redis
+        )
+    }
+
     /// Whether a credentials profile may omit the username.
     ///
     /// Redis ACL users may be password-only and MongoDB supports unauthenticated connections and
@@ -245,6 +256,16 @@ impl SecretKey {
         Self(format!("profile:{id}"))
     }
 
+    /// Keyring entry name for the SSH login password of a profile's tunnel.
+    pub fn for_ssh_password(profile_id: Uuid) -> Self {
+        Self(format!("profile:{profile_id}:ssh-password"))
+    }
+
+    /// Keyring entry name for the private key passphrase of a profile's tunnel.
+    pub fn for_ssh_passphrase(profile_id: Uuid) -> Self {
+        Self(format!("profile:{profile_id}:ssh-passphrase"))
+    }
+
     /// Keyring entry name for the default AI provider's API key.
     pub fn for_ai() -> Self {
         Self(crate::ai::AI_API_KEY_SECRET.to_string())
@@ -309,6 +330,66 @@ impl AuthMethod {
             Self::ApiToken { secret_key, .. } | Self::Credentials { secret_key, .. } => {
                 Some(secret_key)
             }
+        }
+    }
+}
+
+fn default_ssh_port() -> u16 {
+    22
+}
+
+/// SSH bastion configuration used to reach a connection through a local port forward.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshTunnel {
+    /// Host name or address of the SSH bastion.
+    pub host: String,
+    /// SSH port on the bastion.
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    /// User name used to authenticate to the bastion.
+    pub username: String,
+    /// Authentication method for the bastion.
+    pub auth: SshAuth,
+}
+
+impl SshTunnel {
+    /// Keyring entry holding this tunnel's secret, if its authentication method uses one.
+    pub fn secret_key(&self) -> Option<&SecretKey> {
+        self.auth.secret_key()
+    }
+}
+
+/// How a profile authenticates against its SSH bastion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SshAuth {
+    /// Password stored in the secret backend.
+    Password {
+        /// Keyring entry holding the password.
+        secret_key: SecretKey,
+    },
+    /// OpenSSH private key on disk, optionally encrypted with a stored passphrase.
+    PrivateKey {
+        /// Path to the private key file.
+        path: String,
+        /// Optional keyring entry holding the passphrase.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        passphrase_secret_key: Option<SecretKey>,
+    },
+    /// Delegate authentication to a running SSH agent.
+    Agent,
+}
+
+impl SshAuth {
+    /// Keyring entry holding the secret, if this method uses one.
+    pub fn secret_key(&self) -> Option<&SecretKey> {
+        match self {
+            Self::Password { secret_key } => Some(secret_key),
+            Self::PrivateKey {
+                passphrase_secret_key: Some(secret_key),
+                ..
+            } => Some(secret_key),
+            Self::PrivateKey { .. } | Self::Agent => None,
         }
     }
 }
@@ -399,6 +480,12 @@ pub struct ConnectionProfile {
     /// Optional accent color used to visually group connections.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<ConnectionColor>,
+    /// Optional SSH bastion used to reach the service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<SshTunnel>,
+    /// Local loopback address of the active SSH tunnel, filled in at connect time only.
+    #[serde(skip)]
+    pub dial_addr: Option<std::net::SocketAddr>,
 }
 
 impl ConnectionProfile {
@@ -425,6 +512,104 @@ impl ConnectionProfile {
             tls: TlsMode::Prefer,
             tags: Vec::new(),
             color: None,
+            ssh: None,
+            dial_addr: None,
+        }
+    }
+
+    /// Every keyring entry that can hold a secret for this profile.
+    ///
+    /// Returns the primary service credential key first, followed by the SSH tunnel secret
+    /// (password or private key passphrase) when one is configured.
+    pub fn secret_keys(&self) -> Vec<&SecretKey> {
+        let mut keys = Vec::new();
+        if let Some(key) = self.auth.secret_key() {
+            keys.push(key);
+        }
+        if let Some(ssh) = &self.ssh
+            && let Some(key) = ssh.secret_key()
+        {
+            keys.push(key);
+        }
+        keys
+    }
+
+    /// Host and port the provider should dial before any SSH tunnel rewrites the address.
+    ///
+    /// Understands plain host names, bare and bracketed IPv6 literals (`[::1]`, `[::1]:5432`) and
+    /// Redis URLs (`redis://host:6379/0`, `rediss://host`). An explicit port embedded in the host
+    /// takes precedence over [`ConnectionProfile::port`], which in turn falls back to the service
+    /// kind's default port.
+    pub fn network_target(&self) -> CoreResult<(String, u16)> {
+        let raw = self.host.trim();
+        if raw.is_empty() {
+            return Err(CoreError::InvalidProfile(
+                "host must not be empty".to_string(),
+            ));
+        }
+
+        let authority = strip_redis_scheme(raw);
+        if authority.contains("://") {
+            return Err(CoreError::InvalidProfile(
+                "host must not contain a URL scheme".to_string(),
+            ));
+        }
+        let authority = authority.split('/').next().unwrap_or("");
+        if authority.contains('@') {
+            return Err(CoreError::InvalidProfile(
+                "host must not embed credentials; use the username/password fields".to_string(),
+            ));
+        }
+
+        let (host, explicit_port) = split_network_host_port(authority)?;
+        let host = host.trim();
+        let host = if self.kind == ServiceKind::Mssql {
+            host.split_once('\\')
+                .map(|(host, _instance)| host.trim())
+                .unwrap_or(host)
+        } else {
+            host
+        };
+        if host.is_empty() {
+            return Err(CoreError::InvalidProfile(
+                "host must include a host name".to_string(),
+            ));
+        }
+
+        let port = match explicit_port {
+            Some(port) => port,
+            None => self
+                .port
+                .or_else(|| self.kind.default_port())
+                .ok_or_else(|| {
+                    CoreError::InvalidProfile(format!(
+                        "{} does not have a default network port",
+                        self.kind.label()
+                    ))
+                })?,
+        };
+        if port == 0 {
+            return Err(CoreError::InvalidProfile(
+                "port must be greater than zero".to_string(),
+            ));
+        }
+
+        Ok((host.to_string(), port))
+    }
+
+    /// Local SSH tunnel address the provider must dial, if any.
+    ///
+    /// This is fail-closed: a profile with SSH enabled is an error until the tunnel layer assigns
+    /// a loopback address, so a provider can never silently bypass the tunnel and dial the remote
+    /// host directly.
+    pub fn dial_target(&self) -> CoreResult<Option<std::net::SocketAddr>> {
+        match (&self.ssh, self.dial_addr) {
+            (Some(_), Some(addr)) => Ok(Some(addr)),
+            (Some(_), None) => Err(CoreError::InvalidProfile(
+                "SSH tunnel dial address is missing; connect through the SSH tunnel factory"
+                    .to_string(),
+            )),
+            (None, _) => Ok(None),
         }
     }
 
@@ -496,12 +681,132 @@ impl ConnectionProfile {
             }
         }
 
+        if let Some(ssh) = &self.ssh {
+            self.validate_ssh(ssh)?;
+        }
+
+        Ok(())
+    }
+
+    fn validate_ssh(&self, ssh: &SshTunnel) -> CoreResult<()> {
+        if !self.kind.supports_ssh_tunnel() {
+            return Err(CoreError::InvalidProfile(format!(
+                "{} does not support SSH tunnels",
+                self.kind.label()
+            )));
+        }
+        if ssh.host.trim().is_empty() {
+            return Err(CoreError::InvalidProfile(
+                "SSH host must not be empty".to_string(),
+            ));
+        }
+        if ssh.username.trim().is_empty() {
+            return Err(CoreError::InvalidProfile(
+                "SSH username must not be empty".to_string(),
+            ));
+        }
+        if ssh.port == 0 {
+            return Err(CoreError::InvalidProfile(
+                "SSH port must be greater than zero".to_string(),
+            ));
+        }
+        if let SshAuth::PrivateKey { path, .. } = &ssh.auth
+            && path.trim().is_empty()
+        {
+            return Err(CoreError::InvalidProfile(
+                "SSH private key path must not be empty".to_string(),
+            ));
+        }
+        if self.kind == ServiceKind::Postgres && self.host.trim().starts_with('/') {
+            return Err(CoreError::InvalidProfile(
+                "PostgreSQL Unix socket hosts cannot be used through an SSH tunnel".to_string(),
+            ));
+        }
+        if self.kind == ServiceKind::Mssql {
+            let has_instance = self
+                .host
+                .split_once('\\')
+                .is_some_and(|(_, instance)| !instance.trim().is_empty());
+            if has_instance && matches!(self.port, None | Some(1433)) {
+                return Err(CoreError::InvalidProfile(
+                    "MSSQL named instances use the SQL Browser service over UDP, which cannot be \
+                     forwarded through an SSH tunnel; enter an explicit non-1433 TCP port"
+                        .to_string(),
+                ));
+            }
+        }
         Ok(())
     }
 
     /// Combines the profile's stored flag with an ad-hoc UI request.
     pub fn effective_read_only(&self, requested: bool) -> bool {
         self.read_only || requested
+    }
+}
+
+fn strip_redis_scheme(raw: &str) -> &str {
+    if raw
+        .get(..9)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("rediss://"))
+    {
+        &raw[9..]
+    } else if raw
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("redis://"))
+    {
+        &raw[8..]
+    } else {
+        raw
+    }
+}
+
+fn split_network_host_port(authority: &str) -> CoreResult<(&str, Option<u16>)> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some(closing) = rest.find(']') else {
+            return Err(CoreError::InvalidProfile(
+                "invalid IPv6 host: missing closing ']'".to_string(),
+            ));
+        };
+        let host = &rest[..closing];
+        let after = &rest[closing + 1..];
+        let port = if after.is_empty() {
+            None
+        } else if let Some(port) = after.strip_prefix(':') {
+            if port.is_empty() {
+                return Err(CoreError::InvalidProfile(
+                    "port must not be empty".to_string(),
+                ));
+            }
+            Some(
+                port.parse::<u16>()
+                    .map_err(|_| CoreError::InvalidProfile(format!("invalid port `{port}`")))?,
+            )
+        } else {
+            return Err(CoreError::InvalidProfile(
+                "invalid characters after IPv6 host".to_string(),
+            ));
+        };
+        return Ok((host, port));
+    }
+
+    if authority.matches(':').count() > 1 {
+        // A bare IPv6 literal (`::1`) must not be mistaken for `host:port`.
+        return Ok((authority, None));
+    }
+
+    match authority.split_once(':') {
+        Some((host, port)) => {
+            if port.is_empty() {
+                return Err(CoreError::InvalidProfile(
+                    "port must not be empty".to_string(),
+                ));
+            }
+            let port = port
+                .parse::<u16>()
+                .map_err(|_| CoreError::InvalidProfile(format!("invalid port `{port}`")))?;
+            Ok((host, Some(port)))
+        }
+        None => Ok((authority, None)),
     }
 }
 
@@ -1140,5 +1445,439 @@ mod tests {
         assert!(!message.contains(secret), "{message}");
         assert!(!message.contains(&uri), "{message}");
         assert!(!message.contains("cluster0.example.net"), "{message}");
+    }
+
+    fn ssh_password_for(profile_id: Uuid) -> SshTunnel {
+        SshTunnel {
+            host: "bastion.internal".to_string(),
+            port: 22,
+            username: "tunnel".to_string(),
+            auth: SshAuth::Password {
+                secret_key: SecretKey::for_ssh_password(profile_id),
+            },
+        }
+    }
+
+    fn profile_with_ssh(mut profile: ConnectionProfile) -> ConnectionProfile {
+        profile.ssh = Some(ssh_password_for(profile.id));
+        profile
+    }
+
+    #[test]
+    fn ssh_secret_key_names_are_scoped_to_profile() {
+        let id = Uuid::new_v4();
+        assert_eq!(
+            SecretKey::for_ssh_password(id).as_str(),
+            format!("profile:{id}:ssh-password")
+        );
+        assert_eq!(
+            SecretKey::for_ssh_passphrase(id).as_str(),
+            format!("profile:{id}:ssh-passphrase")
+        );
+    }
+
+    #[test]
+    fn profile_without_ssh_field_deserializes_as_none() {
+        let profile = postgres_profile();
+        let json = serde_json::to_value(&profile).unwrap();
+        assert!(json.get("ssh").is_none());
+        assert!(json.get("dial_addr").is_none());
+
+        let mut legacy = json.clone();
+        legacy.as_object_mut().unwrap().remove("ssh");
+        let without_ssh: ConnectionProfile = serde_json::from_value(legacy).unwrap();
+        assert_eq!(without_ssh.ssh, None);
+        assert_eq!(without_ssh.dial_addr, None);
+    }
+
+    #[test]
+    fn ssh_tunnel_serde_roundtrips_all_auth_variants() {
+        let id = Uuid::new_v4();
+        let mut profile = postgres_profile();
+        profile.id = id;
+
+        let password = SshTunnel {
+            host: "bastion.internal".to_string(),
+            port: 2222,
+            username: "tunnel".to_string(),
+            auth: SshAuth::Password {
+                secret_key: SecretKey::for_ssh_password(id),
+            },
+        };
+        profile.ssh = Some(password.clone());
+        let json = serde_json::to_value(&profile).unwrap();
+        assert_eq!(json["ssh"]["host"], "bastion.internal");
+        assert_eq!(json["ssh"]["port"], 2222);
+        assert_eq!(json["ssh"]["auth"]["type"], "password");
+        assert!(json.get("dial_addr").is_none());
+        let back: ConnectionProfile = serde_json::from_value(json).unwrap();
+        assert_eq!(back.ssh.as_ref(), Some(&password));
+
+        let private_key = SshTunnel {
+            host: "bastion.internal".to_string(),
+            port: 22,
+            username: "tunnel".to_string(),
+            auth: SshAuth::PrivateKey {
+                path: "~/.ssh/id_ed25519".to_string(),
+                passphrase_secret_key: Some(SecretKey::for_ssh_passphrase(id)),
+            },
+        };
+        profile.ssh = Some(private_key.clone());
+        let json = serde_json::to_value(&profile).unwrap();
+        assert_eq!(json["ssh"]["auth"]["type"], "private_key");
+        assert_eq!(json["ssh"]["auth"]["path"], "~/.ssh/id_ed25519");
+        assert_eq!(
+            json["ssh"]["auth"]["passphrase_secret_key"],
+            SecretKey::for_ssh_passphrase(id).as_str()
+        );
+        let back: ConnectionProfile = serde_json::from_value(json).unwrap();
+        assert_eq!(back.ssh.as_ref(), Some(&private_key));
+
+        let no_passphrase = SshTunnel {
+            host: "bastion.internal".to_string(),
+            port: 22,
+            username: "tunnel".to_string(),
+            auth: SshAuth::PrivateKey {
+                path: "/keys/id_rsa".to_string(),
+                passphrase_secret_key: None,
+            },
+        };
+        profile.ssh = Some(no_passphrase.clone());
+        let json = serde_json::to_value(&profile).unwrap();
+        assert!(
+            json["ssh"]["auth"]
+                .as_object()
+                .unwrap()
+                .get("passphrase_secret_key")
+                .is_none()
+        );
+        let back: ConnectionProfile = serde_json::from_value(json).unwrap();
+        assert_eq!(back.ssh.as_ref(), Some(&no_passphrase));
+
+        let agent = SshTunnel {
+            host: "bastion.internal".to_string(),
+            port: 22,
+            username: "tunnel".to_string(),
+            auth: SshAuth::Agent,
+        };
+        profile.ssh = Some(agent.clone());
+        let json = serde_json::to_value(&profile).unwrap();
+        assert_eq!(json["ssh"]["auth"]["type"], "agent");
+        let back: ConnectionProfile = serde_json::from_value(json).unwrap();
+        assert_eq!(back.ssh.as_ref(), Some(&agent));
+    }
+
+    #[test]
+    fn ssh_port_defaults_to_22_when_missing_from_json() {
+        let tunnel: SshTunnel = serde_json::from_value(serde_json::json!({
+            "host": "bastion.internal",
+            "username": "tunnel",
+            "auth": { "type": "agent" }
+        }))
+        .unwrap();
+        assert_eq!(tunnel.port, 22);
+    }
+
+    #[test]
+    fn secret_keys_include_primary_and_ssh_secrets() {
+        let profile = postgres_profile();
+        let primary = profile.auth.secret_key().unwrap().clone();
+        assert_eq!(profile.secret_keys(), vec![&primary]);
+
+        let mut password_profile = profile.clone();
+        let ssh_key = SecretKey::for_ssh_password(profile.id);
+        password_profile.ssh = Some(SshTunnel {
+            host: "bastion.internal".into(),
+            port: 22,
+            username: "tunnel".into(),
+            auth: SshAuth::Password {
+                secret_key: ssh_key.clone(),
+            },
+        });
+        assert_eq!(password_profile.secret_keys(), vec![&primary, &ssh_key]);
+
+        let passphrase_key = SecretKey::for_ssh_passphrase(profile.id);
+        let mut key_profile = profile.clone();
+        key_profile.ssh = Some(SshTunnel {
+            host: "bastion.internal".into(),
+            port: 22,
+            username: "tunnel".into(),
+            auth: SshAuth::PrivateKey {
+                path: "/tmp/id_ed25519".into(),
+                passphrase_secret_key: Some(passphrase_key.clone()),
+            },
+        });
+        assert_eq!(key_profile.secret_keys(), vec![&primary, &passphrase_key]);
+
+        let mut agent_profile = profile;
+        agent_profile.ssh = Some(SshTunnel {
+            host: "bastion.internal".into(),
+            port: 22,
+            username: "tunnel".into(),
+            auth: SshAuth::Agent,
+        });
+        assert_eq!(agent_profile.secret_keys(), vec![&primary]);
+    }
+
+    #[test]
+    fn ssh_tunnel_is_supported_only_for_database_and_redis_kinds() {
+        for kind in ServiceKind::ALL {
+            assert_eq!(
+                kind.supports_ssh_tunnel(),
+                matches!(
+                    kind,
+                    ServiceKind::Postgres
+                        | ServiceKind::MySql
+                        | ServiceKind::Mssql
+                        | ServiceKind::Redis
+                ),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_accepts_valid_ssh_tunnel() {
+        let profile = profile_with_ssh(postgres_profile());
+        assert!(profile.validate().is_ok());
+
+        let redis = profile_with_ssh(ConnectionProfile::new(
+            "cache",
+            ServiceKind::Redis,
+            Environment::Dev,
+            "redis.internal",
+            credentials(""),
+        ));
+        assert!(redis.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_ssh_tunnel_on_unsupported_kinds() {
+        let mongo = ConnectionProfile::new(
+            "mongo",
+            ServiceKind::MongoDb,
+            Environment::Dev,
+            "mongo.internal",
+            credentials("app"),
+        );
+        let error = profile_with_ssh(mongo).validate().unwrap_err();
+        assert!(matches!(error, CoreError::InvalidProfile(_)));
+
+        let jenkins = ConnectionProfile::new(
+            "ci",
+            ServiceKind::Jenkins,
+            Environment::Dev,
+            "jenkins.internal",
+            AuthMethod::ApiToken {
+                username: None,
+                secret_key: SecretKey::for_profile(Uuid::new_v4()),
+            },
+        );
+        let error = profile_with_ssh(jenkins).validate().unwrap_err();
+        assert!(matches!(error, CoreError::InvalidProfile(_)));
+    }
+
+    #[test]
+    fn validate_rejects_invalid_ssh_fields() {
+        let mut profile = profile_with_ssh(postgres_profile());
+        profile.ssh.as_mut().unwrap().host = "   ".to_string();
+        assert!(matches!(
+            profile.validate(),
+            Err(CoreError::InvalidProfile(_))
+        ));
+
+        let mut profile = profile_with_ssh(postgres_profile());
+        profile.ssh.as_mut().unwrap().username = "  ".to_string();
+        assert!(matches!(
+            profile.validate(),
+            Err(CoreError::InvalidProfile(_))
+        ));
+
+        let mut profile = profile_with_ssh(postgres_profile());
+        profile.ssh.as_mut().unwrap().port = 0;
+        assert!(matches!(
+            profile.validate(),
+            Err(CoreError::InvalidProfile(_))
+        ));
+
+        let mut profile = profile_with_ssh(postgres_profile());
+        profile.ssh.as_mut().unwrap().auth = SshAuth::PrivateKey {
+            path: "   ".to_string(),
+            passphrase_secret_key: None,
+        };
+        assert!(matches!(
+            profile.validate(),
+            Err(CoreError::InvalidProfile(_))
+        ));
+
+        let mut profile = profile_with_ssh(postgres_profile());
+        profile.ssh.as_mut().unwrap().auth = SshAuth::PrivateKey {
+            path: " ~/.ssh/id_ed25519 ".to_string(),
+            passphrase_secret_key: None,
+        };
+        assert!(profile.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_postgres_unix_socket_through_ssh() {
+        let mut profile = profile_with_ssh(postgres_profile());
+        profile.host = "/var/run/postgresql".to_string();
+        assert!(matches!(
+            profile.validate(),
+            Err(CoreError::InvalidProfile(_))
+        ));
+
+        profile.ssh = None;
+        assert!(profile.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_mssql_named_instance_without_explicit_nonstandard_port() {
+        let mssql = ConnectionProfile::new(
+            "sql",
+            ServiceKind::Mssql,
+            Environment::Dev,
+            r"sql.internal\SQLEXPRESS",
+            credentials("sa"),
+        );
+        let profile = profile_with_ssh(mssql.clone());
+        assert_eq!(profile.port, Some(1433));
+        assert!(matches!(
+            profile.validate(),
+            Err(CoreError::InvalidProfile(_))
+        ));
+
+        let mut no_port = profile_with_ssh(mssql);
+        no_port.port = None;
+        assert!(matches!(
+            no_port.validate(),
+            Err(CoreError::InvalidProfile(_))
+        ));
+
+        let mut explicit = no_port.clone();
+        explicit.port = Some(1434);
+        assert!(explicit.validate().is_ok());
+
+        let plain = profile_with_ssh(ConnectionProfile::new(
+            "sql",
+            ServiceKind::Mssql,
+            Environment::Dev,
+            "sql.internal",
+            credentials("sa"),
+        ));
+        assert!(plain.validate().is_ok());
+    }
+
+    #[test]
+    fn mssql_network_target_strips_named_instance_suffix() {
+        let mut profile = ConnectionProfile::new(
+            "sql",
+            ServiceKind::Mssql,
+            Environment::Dev,
+            r"sql.internal\SQLEXPRESS",
+            credentials("sa"),
+        );
+        profile.port = Some(1434);
+        assert_eq!(
+            profile.network_target().unwrap(),
+            ("sql.internal".to_string(), 1434)
+        );
+    }
+
+    #[test]
+    fn network_target_parses_hosts_urls_and_defaults() {
+        let mut profile = postgres_profile();
+        assert_eq!(
+            profile.network_target().unwrap(),
+            ("localhost".to_string(), 5432)
+        );
+
+        profile.host = "db.internal:6543".to_string();
+        assert_eq!(
+            profile.network_target().unwrap(),
+            ("db.internal".to_string(), 6543)
+        );
+
+        profile.host = "[::1]".to_string();
+        profile.port = None;
+        assert_eq!(profile.network_target().unwrap(), ("::1".to_string(), 5432));
+
+        profile.host = "[::1]:6544".to_string();
+        assert_eq!(profile.network_target().unwrap(), ("::1".to_string(), 6544));
+
+        profile.host = "::1".to_string();
+        assert_eq!(profile.network_target().unwrap(), ("::1".to_string(), 5432));
+
+        let mut redis = ConnectionProfile::new(
+            "cache",
+            ServiceKind::Redis,
+            Environment::Dev,
+            "redis://redis.internal",
+            credentials(""),
+        );
+        assert_eq!(
+            redis.network_target().unwrap(),
+            ("redis.internal".to_string(), 6379)
+        );
+
+        redis.host = "redis://redis.internal:6380/2".to_string();
+        assert_eq!(
+            redis.network_target().unwrap(),
+            ("redis.internal".to_string(), 6380)
+        );
+
+        redis.host = "rediss://redis.internal:6390/0".to_string();
+        assert_eq!(
+            redis.network_target().unwrap(),
+            ("redis.internal".to_string(), 6390)
+        );
+
+        redis.host = "redis://redis.internal".to_string();
+        redis.port = Some(7000);
+        assert_eq!(
+            redis.network_target().unwrap(),
+            ("redis.internal".to_string(), 7000)
+        );
+
+        redis.host = "redis://[::1]:6381/1".to_string();
+        assert_eq!(redis.network_target().unwrap(), ("::1".to_string(), 6381));
+
+        redis.host = "  ".to_string();
+        assert!(matches!(
+            redis.network_target(),
+            Err(CoreError::InvalidProfile(_))
+        ));
+
+        redis.host = "redis.internal:not-a-port".to_string();
+        assert!(matches!(
+            redis.network_target(),
+            Err(CoreError::InvalidProfile(_))
+        ));
+
+        redis.host = "redis://user:pass@redis.internal".to_string();
+        assert!(matches!(
+            redis.network_target(),
+            Err(CoreError::InvalidProfile(_))
+        ));
+    }
+
+    #[test]
+    fn dial_target_is_fail_closed_for_ssh_profiles() {
+        let mut profile = postgres_profile();
+        assert_eq!(profile.dial_target().unwrap(), None);
+
+        let addr: std::net::SocketAddr = "127.0.0.1:41234".parse().unwrap();
+        profile.dial_addr = Some(addr);
+        assert_eq!(profile.dial_target().unwrap(), None);
+
+        let mut ssh_profile = postgres_profile();
+        ssh_profile.ssh = Some(ssh_password_for(ssh_profile.id));
+        assert!(matches!(
+            ssh_profile.dial_target(),
+            Err(CoreError::InvalidProfile(_))
+        ));
+
+        ssh_profile.dial_addr = Some(addr);
+        assert_eq!(ssh_profile.dial_target().unwrap(), Some(addr));
     }
 }

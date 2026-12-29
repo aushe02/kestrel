@@ -110,13 +110,14 @@ impl SecretStore for InMemorySecretStore {
     }
 }
 
-/// [`SecretStore`] that overlays one in-memory secret on top of another store.
+/// [`SecretStore`] that overlays in-memory secrets on top of another store.
 ///
 /// The UI uses it for "test connection": a password the user typed but did not save yet is
 /// resolved through this store while every other key falls back to the persisted secret backend.
+/// Several secrets can be overlaid (for example the service password and an SSH tunnel password).
 pub struct OverlaySecretStore {
     inner: Arc<dyn SecretStore>,
-    override_entry: Option<(SecretKey, Option<String>)>,
+    overrides: HashMap<SecretKey, Option<String>>,
 }
 
 impl OverlaySecretStore {
@@ -124,7 +125,7 @@ impl OverlaySecretStore {
     pub fn new(inner: Arc<dyn SecretStore>) -> Self {
         Self {
             inner,
-            override_entry: None,
+            overrides: HashMap::new(),
         }
     }
 
@@ -136,7 +137,7 @@ impl OverlaySecretStore {
     ) -> Self {
         Self {
             inner,
-            override_entry: Some((key, Some(secret.into()))),
+            overrides: HashMap::from([(key, Some(secret.into()))]),
         }
     }
 
@@ -147,8 +148,20 @@ impl OverlaySecretStore {
     pub fn without_secret(inner: Arc<dyn SecretStore>, key: SecretKey) -> Self {
         Self {
             inner,
-            override_entry: Some((key, None)),
+            overrides: HashMap::from([(key, None)]),
         }
+    }
+
+    /// Adds another overridden secret to this overlay.
+    pub fn and_secret(mut self, key: SecretKey, secret: impl Into<String>) -> Self {
+        self.overrides.insert(key, Some(secret.into()));
+        self
+    }
+
+    /// Hides another key as if no secret were stored, without deleting it.
+    pub fn and_hidden(mut self, key: SecretKey) -> Self {
+        self.overrides.insert(key, None);
+        self
     }
 }
 
@@ -158,9 +171,7 @@ impl SecretStore for OverlaySecretStore {
     }
 
     fn get(&self, key: &SecretKey) -> CoreResult<Option<String>> {
-        if let Some((overridden_key, secret)) = &self.override_entry
-            && overridden_key == key
-        {
+        if let Some(secret) = self.overrides.get(key) {
             return Ok(secret.clone());
         }
         self.inner.get(key)
@@ -271,5 +282,33 @@ mod tests {
 
         overlay.delete(&key).unwrap();
         assert_eq!(inner.get(&key).unwrap(), None);
+    }
+
+    #[test]
+    fn overlay_supports_chained_secrets_and_hidden_keys() {
+        let inner = Arc::new(InMemorySecretStore::new());
+        let primary = SecretKey::for_profile(Uuid::new_v4());
+        let ssh_password = SecretKey::for_ssh_password(Uuid::new_v4());
+        let ssh_passphrase = SecretKey::for_ssh_passphrase(Uuid::new_v4());
+        inner.set(&primary, "stored-primary").unwrap();
+        inner.set(&ssh_password, "stored-ssh").unwrap();
+        inner.set(&ssh_passphrase, "stored-passphrase").unwrap();
+
+        let overlay = OverlaySecretStore::with_secret(inner.clone(), primary.clone(), "typed")
+            .and_secret(ssh_password.clone(), "typed-ssh")
+            .and_hidden(ssh_passphrase.clone());
+
+        assert_eq!(overlay.get(&primary).unwrap().as_deref(), Some("typed"));
+        assert_eq!(
+            overlay.get(&ssh_password).unwrap().as_deref(),
+            Some("typed-ssh")
+        );
+        assert_eq!(overlay.get(&ssh_passphrase).unwrap(), None);
+
+        // Hidden entries must remain intact in the wrapped store.
+        assert_eq!(
+            inner.get(&ssh_passphrase).unwrap().as_deref(),
+            Some("stored-passphrase")
+        );
     }
 }

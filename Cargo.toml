@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/core",
+    "crates/ssh",
     "crates/updater",
     "crates/ui",
     "crates/app",
@@ -26,6 +27,7 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 kestrel-core = { path = "crates/core" }
+kestrel-ssh = { path = "crates/ssh" }
 kestrel-updater = { path = "crates/updater" }
 kestrel-ui = { path = "crates/ui" }
 kestrel-ai = { path = "crates/ai" }
@@ -68,6 +70,8 @@ flate2 = "1.1.11"
 sha2 = "0.11"
 semver = "1"
 tar = { version = "0.4", default-features = false }
+russh = { version = "0.67.1", default-features = false, features = ["ring", "cipher-aes-gcm", "cipher-aes-ctr", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption"] }
+ring = "0.17"
 
 [profile.dev.package."*"]
 opt-level = 3

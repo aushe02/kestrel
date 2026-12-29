@@ -13,6 +13,7 @@ Kestrel is a native Rust + GPUI desktop client for databases, queues, caches, ob
 | `kestrel` | `crates/app` | Desktop binary entry point, provider registration, and demo mode |
 | `kestrel-ai` | `crates/ai` | Kestrel Copilot: OpenAI-compatible client, agent loop, policy, redaction, and conversation history |
 | `kestrel-terminal` | `crates/terminal` | Embedded PTY/ConPTY backend, isolated session directories and leases, external terminal launcher |
+| `kestrel-ssh` | `crates/ssh` | SSH bastion tunnels: host-key verification, password/key/agent authentication, loopback port forwarding, tunnel lease reuse, and tunneled provider wrapping |
 | `kestrel-updater` | `crates/updater` | GitHub release self-updater: version checks, verified downloads, and platform installers |
 | `kestrel-provider-http` | `crates/providers/http` | Shared HTTP client pinned to `rustls` + `ring`; re-exported by provider crates |
 | `kestrel-provider-postgres` | `crates/providers/postgres` | PostgreSQL SQL and server administration provider |
