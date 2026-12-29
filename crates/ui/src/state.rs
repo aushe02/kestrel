@@ -4,11 +4,23 @@ use std::sync::Arc;
 
 use gpui_kit::{App, Context, EventEmitter, Global, Task};
 use kestrel_core::{
-    AiAssistant, ConnectionProfile, CoreResult, ProfileService, ProviderRegistry, SecretStore,
+    AiAssistant, ConnectionProfile, CoreError, CoreResult, ProfileService, ProviderRegistry,
+    SecretStore, SshHostKey, SshHostKeyStore,
 };
 use uuid::Uuid;
 
 use crate::runtime;
+
+/// Host key store used when the UI runs without a configured `known_hosts` file (tests).
+struct UnavailableSshHostKeyStore;
+
+impl SshHostKeyStore for UnavailableSshHostKeyStore {
+    fn trust(&self, _key: &SshHostKey) -> CoreResult<()> {
+        Err(CoreError::Unsupported(
+            "SSH host key trust is not configured",
+        ))
+    }
+}
 
 /// Long-lived services created once at startup and shared by every view.
 pub struct AppServices {
@@ -22,6 +34,8 @@ pub struct AppServices {
     pub ai: Arc<dyn AiAssistant>,
     /// Warning to surface when a service could not be initialized normally.
     pub startup_warning: Option<String>,
+    /// Trusted SSH host keys persisted after explicit user verification.
+    pub ssh_host_keys: Arc<dyn SshHostKeyStore>,
 }
 
 impl Global for AppServices {}
@@ -35,6 +49,11 @@ impl AppServices {
     /// Clones the shares that background tasks need.
     pub fn profile_service(&self) -> Arc<ProfileService> {
         self.profiles.clone()
+    }
+
+    /// Host key store for UI tests that never establish an SSH tunnel.
+    pub fn noop_ssh_host_keys() -> Arc<dyn SshHostKeyStore> {
+        Arc::new(UnavailableSshHostKeyStore)
     }
 }
 

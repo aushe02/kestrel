@@ -1,6 +1,7 @@
 //! Live Redis connection, key/value browsing and thin resource browsing.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -58,29 +59,6 @@ impl ConnectionPool {
         }
     }
 
-    /// Returns a manager connected to `db`, creating and caching it on first use.
-    async fn manager(&self, db: u32) -> CoreResult<ConnectionManager> {
-        let mut managers = self.managers.lock().await;
-        if let Some(manager) = managers.get(&db) {
-            return Ok(manager.clone());
-        }
-
-        let client = Client::open(self.endpoint.connection_info(db))
-            .map_err(|err| map_redis_error("could not build the Redis client", err))?;
-        let config = ConnectionManagerConfig::new()
-            .set_connection_timeout(Some(CONNECTION_TIMEOUT))
-            .set_response_timeout(Some(RESPONSE_TIMEOUT))
-            .set_min_delay(Duration::from_millis(100))
-            .set_max_delay(Duration::from_millis(250))
-            .set_number_of_retries(CONNECTION_RETRIES);
-        let manager = ConnectionManager::new_with_config(client, config)
-            .await
-            .map_err(|err| map_redis_error("could not connect to Redis", err))?;
-
-        managers.insert(db, manager.clone());
-        Ok(manager)
-    }
-
     /// Drops every cached manager, closing the physical connections when the last clone is gone.
     async fn clear(&self) {
         self.managers.lock().await.clear();
@@ -96,6 +74,7 @@ pub struct RedisProvider {
     read_only: bool,
     db: u32,
     pool: ConnectionPool,
+    closed: Arc<AtomicBool>,
 }
 
 impl RedisProvider {
@@ -107,6 +86,7 @@ impl RedisProvider {
             read_only,
             db,
             pool: ConnectionPool::new(endpoint),
+            closed: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -120,7 +100,52 @@ impl RedisProvider {
                 endpoint: Arc::clone(&self.pool.endpoint),
                 managers: Arc::clone(&self.pool.managers),
             },
+            closed: Arc::clone(&self.closed),
         }
+    }
+
+    /// Fails closed once this provider (or any database-scoped handle) has been disconnected.
+    fn ensure_open(&self) -> CoreResult<()> {
+        if self.closed.load(Ordering::SeqCst) {
+            Err(CoreError::Connection(
+                "Redis connection is closed".to_string(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Returns a manager connected to `db`, creating and caching it on first use.
+    async fn manager(&self, db: u32) -> CoreResult<ConnectionManager> {
+        self.ensure_open()?;
+        let mut managers = self.pool.managers.lock().await;
+        self.ensure_open()?;
+
+        if let Some(manager) = managers.get(&db) {
+            return Ok(manager.clone());
+        }
+
+        let client = Client::open(self.pool.endpoint.connection_info(db))
+            .map_err(|err| map_redis_error("could not build the Redis client", err))?;
+        // A tunneled manager must never redial its loopback port after the tunnel lease is
+        // released: a new process could have taken that port over.
+        let retries = if self.pool.endpoint.dial_addr().is_some() {
+            0
+        } else {
+            CONNECTION_RETRIES
+        };
+        let config = ConnectionManagerConfig::new()
+            .set_connection_timeout(Some(CONNECTION_TIMEOUT))
+            .set_response_timeout(Some(RESPONSE_TIMEOUT))
+            .set_min_delay(Duration::from_millis(100))
+            .set_max_delay(Duration::from_millis(250))
+            .set_number_of_retries(retries);
+        let manager = ConnectionManager::new_with_config(client, config)
+            .await
+            .map_err(|err| map_redis_error("could not connect to Redis", err))?;
+
+        managers.insert(db, manager.clone());
+        Ok(manager)
     }
 
     /// Logical database this handle is bound to.
@@ -140,7 +165,9 @@ impl RedisProvider {
 
     /// Runs `command` against logical database `db`.
     async fn query<T: FromRedisValue>(&self, db: u32, command: &redis::Cmd) -> CoreResult<T> {
-        let mut manager = self.pool.manager(db).await?;
+        self.ensure_open()?;
+        let mut manager = self.manager(db).await?;
+        self.ensure_open()?;
         command
             .query_async(&mut manager)
             .await
@@ -207,6 +234,7 @@ impl ConnectionProvider for RedisProvider {
     }
 
     async fn disconnect(&self) -> CoreResult<()> {
+        self.closed.store(true, Ordering::SeqCst);
         self.pool.clear().await;
         Ok(())
     }
@@ -614,8 +642,9 @@ fn map_redis_error(context: &str, err: redis::RedisError) -> CoreError {
 mod tests {
     use kestrel_core::{
         AuthMethod, ConnectionProfile, Environment, InMemorySecretStore, KeyValueProvider,
-        ProviderFactory, SecretKey, SecretStore, ServiceKind,
+        ProviderFactory, SecretKey, SecretStore, ServiceKind, SshAuth, SshTunnel,
     };
+    use redis::ConnectionAddr;
 
     use super::*;
     use crate::RedisProviderFactory;
@@ -684,6 +713,7 @@ mod tests {
         assert_eq!(scoped.database(), 4);
         assert!(Arc::ptr_eq(&provider.pool.managers, &scoped.pool.managers));
         assert!(Arc::ptr_eq(&provider.pool.endpoint, &scoped.pool.endpoint));
+        assert!(Arc::ptr_eq(&provider.closed, &scoped.closed));
     }
 
     #[tokio::test]
@@ -691,6 +721,58 @@ mod tests {
         let provider = offline(false);
         // Creating the handle must not contact the server: nothing listens on port 1.
         assert!(provider.for_database(3).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn scoped_database_handle_fails_after_disconnect() {
+        let provider = offline(false);
+        let scoped = provider
+            .for_database(3)
+            .await
+            .expect("for_database is lazy");
+        provider.disconnect().await.expect("disconnect succeeds");
+
+        let err = scoped
+            .scan("*", None, 10)
+            .await
+            .expect_err("a scoped handle must not reconnect after disconnect");
+        assert!(
+            matches!(err, CoreError::Connection(ref message) if message == "Redis connection is closed"),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn for_database_preserves_tunnel_dial_addr() {
+        let mut tunneled = profile(false);
+        tunneled.host = "redis.internal".to_string();
+        tunneled.port = Some(6379);
+        tunneled.ssh = Some(SshTunnel {
+            host: "bastion.internal".to_string(),
+            port: 22,
+            username: "ops".to_string(),
+            auth: SshAuth::Agent,
+        });
+        let dial_addr: std::net::SocketAddr = "127.0.0.1:46379".parse().expect("loopback");
+        tunneled.dial_addr = Some(dial_addr);
+        let secrets = InMemorySecretStore::new();
+        let endpoint = RedisEndpoint::from_profile(&tunneled, &secrets).expect("endpoint");
+        let provider = RedisProvider::new(tunneled.id, false, endpoint);
+
+        // `for_database` delegates to `with_database`, which shares the endpoint including its
+        // tunnel dial address with every database-scoped handle.
+        let scoped = provider.with_database(5);
+        assert_eq!(scoped.endpoint().dial_addr(), Some(dial_addr));
+        assert_eq!(
+            scoped.endpoint().url_for(5),
+            "redis://redis.internal:6379/5"
+        );
+        assert_eq!(
+            scoped.endpoint().connection_info(5).addr(),
+            &ConnectionAddr::Tcp("127.0.0.1".to_string(), 46379)
+        );
+
+        let _handle = provider.for_database(5).await.expect("lazy handle");
     }
 
     #[tokio::test]

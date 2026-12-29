@@ -26,7 +26,7 @@ use tiberius::{Config, QueryItem, QueryStream, Row, ToSql};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use crate::config::build_config;
+use crate::config::{MssqlConfig, build_config};
 use crate::conn::{self, MssqlClient};
 use crate::decode::{column_type_name, decode};
 use crate::diagram;
@@ -94,7 +94,7 @@ struct Shared {
     id: Uuid,
     read_only: bool,
     closed: AtomicBool,
-    config: Config,
+    config: MssqlConfig,
     meta: Mutex<Option<MssqlClient>>,
     sessions: std::sync::Mutex<Vec<Weak<Mutex<Option<MssqlClient>>>>>,
 }
@@ -132,7 +132,12 @@ pub struct MssqlProvider {
 }
 
 impl MssqlProvider {
-    fn from_parts(id: Uuid, read_only: bool, config: Config, client: Option<MssqlClient>) -> Self {
+    fn from_parts(
+        id: Uuid,
+        read_only: bool,
+        config: MssqlConfig,
+        client: Option<MssqlClient>,
+    ) -> Self {
         let shared = Arc::new(Shared {
             id,
             read_only,
@@ -156,7 +161,12 @@ impl MssqlProvider {
     }
 
     /// Opens a provider and connects eagerly so configuration errors surface immediately.
-    pub async fn open(config: Config, id: Uuid, read_only: bool) -> CoreResult<Self> {
+    pub async fn open(
+        config: impl Into<MssqlConfig>,
+        id: Uuid,
+        read_only: bool,
+    ) -> CoreResult<Self> {
+        let config = config.into();
         let client = conn::connect(&config).await?;
         Ok(Self::from_parts(id, read_only, config, Some(client)))
     }

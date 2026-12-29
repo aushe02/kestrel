@@ -21,7 +21,7 @@ use gpui_kit::*;
 use kestrel_core::mongo_uri;
 use kestrel_core::{
     AuthKind, AuthMethod, ConnectionColor, ConnectionProfile, Environment, OverlaySecretStore,
-    ProfileField, ProviderRegistry, SecretKey, SecretStore, ServiceKind, TlsMode,
+    ProfileField, ProviderRegistry, SecretKey, SecretStore, ServiceKind, SshTunnel, TlsMode,
 };
 use uuid::Uuid;
 
@@ -150,6 +150,8 @@ pub struct ConnectionFormData {
     pub visible_databases: Option<Vec<String>>,
     /// Optional accent color chosen for the connection.
     pub color: Option<ConnectionColor>,
+    /// SSH bastion preserved from the edited profile until the SSH form is available.
+    pub ssh: Option<SshTunnel>,
 }
 
 impl Default for ConnectionFormData {
@@ -190,6 +192,7 @@ impl ConnectionFormData {
             tags: Vec::new(),
             visible_databases: None,
             color: None,
+            ssh: None,
         }
     }
 
@@ -251,6 +254,7 @@ impl ConnectionFormData {
             tags: profile.tags.clone(),
             visible_databases: profile.visible_databases.clone(),
             color: profile.color,
+            ssh: profile.ssh.clone(),
         }
     }
 
@@ -501,7 +505,7 @@ impl ConnectionFormData {
             tags: self.tags.clone(),
             visible_databases: self.visible_databases.clone(),
             color: self.color,
-            ssh: None,
+            ssh: self.ssh.clone(),
             dial_addr: None,
         };
 
@@ -1945,10 +1949,13 @@ fn open_connection_dialog_inner(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::{ConnectionFormData, FormField, StoredSecretState};
     use kestrel_core::{
-        AuthKind, AuthMethod, ConnectionColor, ConnectionProfile, Environment, SecretKey,
-        ServiceKind, TlsMode,
+        AuthKind, AuthMethod, ConnectionColor, ConnectionProfile, Environment,
+        InMemoryProfileStore, InMemorySecretStore, ProfileSecretChanges, ProfileService,
+        SecretChange, SecretKey, SecretStore, ServiceKind, SshAuth, SshTunnel, TlsMode,
     };
     use uuid::Uuid;
 
@@ -2596,6 +2603,108 @@ mod tests {
 
         let edit = ConnectionFormData::from_profile(&profile);
         assert_eq!(edit.tls, TlsMode::VerifyFull);
+    }
+
+    #[test]
+    fn edit_preserves_the_existing_ssh_tunnel() {
+        let mut profile = ConnectionProfile::new(
+            "primary",
+            ServiceKind::Postgres,
+            Environment::Dev,
+            "db.internal",
+            AuthMethod::Credentials {
+                username: "app".to_string(),
+                secret_key: SecretKey::for_profile(Uuid::nil()),
+            },
+        );
+        profile.auth = AuthMethod::Credentials {
+            username: "app".to_string(),
+            secret_key: SecretKey::for_profile(profile.id),
+        };
+        let ssh = SshTunnel {
+            host: "bastion.internal".to_string(),
+            port: 22,
+            username: "ops".to_string(),
+            auth: SshAuth::Agent,
+        };
+        profile.ssh = Some(ssh.clone());
+        profile.dial_addr = Some("127.0.0.1:54321".parse().expect("loopback"));
+
+        let form = ConnectionFormData::from_profile(&profile);
+        let (edited, secret) = form.to_profile().expect("edit form");
+
+        assert_eq!(
+            edited.ssh,
+            Some(ssh),
+            "editing must not wipe the SSH tunnel"
+        );
+        assert_eq!(edited.dial_addr, None);
+        assert_eq!(secret, None);
+    }
+
+    #[test]
+    fn editing_a_profile_keeps_its_stored_ssh_password() {
+        let store = Arc::new(InMemoryProfileStore::new());
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let service = ProfileService::new(store, secrets.clone());
+
+        let mut profile = ConnectionProfile::new(
+            "primary",
+            ServiceKind::Postgres,
+            Environment::Dev,
+            "db.internal",
+            AuthMethod::Credentials {
+                username: "app".to_string(),
+                secret_key: SecretKey::for_profile(Uuid::nil()),
+            },
+        );
+        let primary_key = SecretKey::for_profile(profile.id);
+        profile.auth = AuthMethod::Credentials {
+            username: "app".to_string(),
+            secret_key: primary_key.clone(),
+        };
+        let ssh_key = SecretKey::for_ssh_password(profile.id);
+        profile.ssh = Some(SshTunnel {
+            host: "bastion.internal".to_string(),
+            port: 22,
+            username: "ops".to_string(),
+            auth: SshAuth::Password {
+                secret_key: ssh_key.clone(),
+            },
+        });
+        service
+            .save_with_secrets(
+                profile.clone(),
+                ProfileSecretChanges {
+                    primary: SecretChange::Set("db-secret".to_string()),
+                    ssh: SecretChange::Set("ssh-secret".to_string()),
+                },
+            )
+            .expect("initial save");
+
+        let mut form = ConnectionFormData::from_profile(&profile);
+        form.name = "primary-edited".to_string();
+        form.tls = TlsMode::Require;
+        let (edited, new_secret) = form.to_profile().expect("edit form");
+        assert_eq!(new_secret, None);
+
+        service
+            .save_with_secret_removal(edited, new_secret, false)
+            .expect("edit save");
+
+        assert_eq!(
+            secrets.get(&ssh_key).unwrap().as_deref(),
+            Some("ssh-secret"),
+            "editing the profile must preserve the SSH tunnel password"
+        );
+        assert_eq!(
+            secrets.get(&primary_key).unwrap().as_deref(),
+            Some("db-secret")
+        );
+        let saved = service.list().expect("list profiles");
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].name, "primary-edited");
+        assert_eq!(saved[0].ssh, profile.ssh);
     }
 
     #[test]

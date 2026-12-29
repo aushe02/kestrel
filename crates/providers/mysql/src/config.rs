@@ -110,15 +110,27 @@ pub fn build_config(
         ));
     }
 
+    let dial_addr = profile.dial_target()?;
+    // Parse through `network_target` for tunneled profiles so TLS SNI and hostname validation
+    // receive a clean host without IPv6 brackets or an embedded port.
+    let host = if dial_addr.is_some() {
+        profile.network_target()?.0
+    } else {
+        host.to_string()
+    };
+
     let database = profile
         .database
         .as_deref()
         .map(str::trim)
         .filter(|database| !database.is_empty());
 
-    let opts = OptsBuilder::default()
-        .ip_or_hostname(host)
-        .tcp_port(profile.port.unwrap_or(DEFAULT_PORT))
+    let mut builder = OptsBuilder::default()
+        .ip_or_hostname(&host)
+        .tcp_port(match dial_addr {
+            Some(addr) => addr.port(),
+            None => profile.port.unwrap_or(DEFAULT_PORT),
+        })
         .user(Some(username))
         .pass(secrets.get(secret_key)?)
         .db_name(database)
@@ -129,8 +141,14 @@ pub fn build_config(
         .prefer_socket(false)
         .stmt_cache_size(0)
         // Picks the server's default utf8mb4 collation, like the official command line client.
-        .init(vec!["SET NAMES utf8mb4"])
-        .into();
+        .init(vec!["SET NAMES utf8mb4"]);
+    if let Some(addr) = dial_addr {
+        // Keep `ip_or_hostname` as the original database host so mysql_async validates the TLS
+        // certificate and sends SNI for it, and only replace the resolved TCP destination with
+        // the SSH tunnel listener.
+        builder = builder.resolved_ips(Some(vec![addr.ip()]));
+    }
+    let opts = builder.into();
 
     Ok(MySqlConfig {
         opts,
@@ -180,7 +198,9 @@ fn platform_roots() -> CoreResult<Vec<Vec<u8>>> {
 
 #[cfg(test)]
 mod tests {
-    use kestrel_core::{Environment, InMemorySecretStore, SecretKey};
+    use std::net::IpAddr;
+
+    use kestrel_core::{Environment, InMemorySecretStore, SecretKey, SshAuth, SshTunnel};
     use uuid::Uuid;
 
     use super::*;
@@ -196,6 +216,15 @@ mod tests {
                 secret_key: SecretKey::for_profile(Uuid::new_v4()),
             },
         )
+    }
+
+    fn ssh_tunnel() -> SshTunnel {
+        SshTunnel {
+            host: "bastion.internal".to_string(),
+            port: 22,
+            username: "ops".to_string(),
+            auth: SshAuth::Agent,
+        }
     }
 
     fn build(profile: &ConnectionProfile) -> CoreResult<MySqlConfig> {
@@ -280,6 +309,84 @@ mod tests {
         other_auth.auth = AuthMethod::WindowsAuth;
         for profile in [other_kind, other_auth, profile("   ")] {
             assert!(matches!(build(&profile), Err(CoreError::InvalidProfile(_))));
+        }
+    }
+
+    #[test]
+    fn ssh_profile_without_dial_addr_fails_closed() {
+        let mut profile = profile("db.internal");
+        profile.ssh = Some(ssh_tunnel());
+
+        match build(&profile) {
+            Err(CoreError::InvalidProfile(message)) => {
+                assert!(message.contains("SSH tunnel"), "{message}");
+            }
+            other => panic!("expected a fail-closed invalid profile error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn verify_full_over_tunnel_keeps_original_host_and_dials_loopback() {
+        let mut profile = profile("db.internal");
+        profile.tls = TlsMode::VerifyFull;
+        profile.ssh = Some(ssh_tunnel());
+        profile.dial_addr = Some("127.0.0.1:53306".parse().expect("loopback address"));
+
+        match build(&profile) {
+            Ok(config) => {
+                // mysql_async uses `ip_or_hostname` for TLS SNI and domain validation while
+                // connecting to `resolved_ips` and `tcp_port`.
+                assert_eq!(config.opts.ip_or_hostname(), "db.internal");
+                assert_eq!(
+                    config.opts.resolved_ips(),
+                    &Some(vec![IpAddr::from([127, 0, 0, 1])])
+                );
+                assert_eq!(config.opts.tcp_port(), 53306);
+                let ssl = config.opts.ssl_opts().expect("verify-full TLS");
+                assert!(!ssl.accept_invalid_certs());
+                assert!(!ssl.skip_domain_validation());
+            }
+            Err(err) => {
+                // Minimal containers may lack a platform certificate store; that is a hard
+                // failure, never a downgrade. Re-check the tunnel wiring with `Require`.
+                assert!(matches!(err, CoreError::Internal(_)), "{err:?}");
+                profile.tls = TlsMode::Require;
+                let config = build(&profile).expect("config must build");
+                assert_eq!(config.opts.ip_or_hostname(), "db.internal");
+                assert_eq!(
+                    config.opts.resolved_ips(),
+                    &Some(vec![IpAddr::from([127, 0, 0, 1])])
+                );
+                assert_eq!(config.opts.tcp_port(), 53306);
+            }
+        }
+    }
+
+    #[test]
+    fn tunneled_tls_hostname_strips_brackets_and_embedded_ports() {
+        for (raw, expected) in [
+            ("[::1]", "::1"),
+            ("[::1]:3306", "::1"),
+            ("db.internal:3307", "db.internal"),
+        ] {
+            let mut profile = profile(raw);
+            profile.tls = TlsMode::Require;
+            profile.ssh = Some(ssh_tunnel());
+            profile.dial_addr = Some("127.0.0.1:53306".parse().expect("loopback address"));
+
+            let config = build(&profile).expect("config must build");
+
+            assert_eq!(config.opts.ip_or_hostname(), expected, "{raw}");
+            assert!(
+                rustls::pki_types::ServerName::try_from(expected).is_ok(),
+                "{raw} must be a valid TLS server name"
+            );
+            assert_eq!(
+                config.opts.resolved_ips(),
+                &Some(vec![IpAddr::from([127, 0, 0, 1])]),
+                "{raw}"
+            );
+            assert_eq!(config.opts.tcp_port(), 53306, "{raw}");
         }
     }
 }

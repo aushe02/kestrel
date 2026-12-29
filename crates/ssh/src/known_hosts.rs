@@ -20,6 +20,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 pub struct KnownHostsStore {
     user_path: Option<PathBuf>,
     managed_path: PathBuf,
+    fail_closed: bool,
     write_lock: Mutex<()>,
 }
 
@@ -30,6 +31,7 @@ impl KnownHostsStore {
         Self {
             user_path: default_user_known_hosts_path(),
             managed_path: managed_path.into(),
+            fail_closed: false,
             write_lock: Mutex::new(()),
         }
     }
@@ -40,6 +42,20 @@ impl KnownHostsStore {
         Self {
             user_path,
             managed_path: managed_path.into(),
+            fail_closed: false,
+            write_lock: Mutex::new(()),
+        }
+    }
+
+    /// Creates a store that rejects every host-key lookup and trust operation.
+    ///
+    /// Used when no private configuration directory is available so host keys are never read
+    /// from or written to a shared location.
+    pub fn fail_closed() -> Self {
+        Self {
+            user_path: None,
+            managed_path: PathBuf::new(),
+            fail_closed: true,
             write_lock: Mutex::new(()),
         }
     }
@@ -146,6 +162,9 @@ impl KnownHostsStore {
 
     /// Records `host_key` in the Kestrel-managed known_hosts file.
     pub fn trust(&self, host_key: &SshHostKey) -> CoreResult<()> {
+        if self.fail_closed {
+            return Err(CoreError::ConfigDirUnavailable);
+        }
         let parsed =
             PublicKey::from_openssh(host_key.public_key_openssh.trim()).map_err(|err| {
                 CoreError::Ssh {
@@ -193,6 +212,9 @@ impl KnownHostsStore {
     }
 
     fn load_entries(&self) -> CoreResult<Vec<KnownHostsRecord>> {
+        if self.fail_closed {
+            return Err(CoreError::ConfigDirUnavailable);
+        }
         let mut entries = Vec::new();
         if let Some(path) = &self.user_path {
             read_known_hosts_file(path, &mut entries)?;
@@ -418,6 +440,27 @@ mod tests {
         let store = KnownHostsStore::without_user_known_hosts(&managed);
         assert!(store.verify("db.example.test", 22, &public).is_ok());
         assert!(store.verify("DB.EXAMPLE.TEST", 22, &public).is_ok());
+    }
+
+    #[test]
+    fn fail_closed_store_rejects_lookup_and_trust() {
+        let store = KnownHostsStore::fail_closed();
+        let key = test_key();
+        let public = key.public_key();
+        let host_key = describe_host_key("db.example.test", 22, public);
+
+        assert!(matches!(
+            store.verify("db.example.test", 22, public),
+            Err(CoreError::ConfigDirUnavailable)
+        ));
+        assert!(matches!(
+            store.trust(&host_key),
+            Err(CoreError::ConfigDirUnavailable)
+        ));
+        assert!(matches!(
+            store.known_algorithms("db.example.test", 22),
+            Err(CoreError::ConfigDirUnavailable)
+        ));
     }
 
     #[test]

@@ -1017,7 +1017,8 @@ impl SqlPanel {
             || self.profile.host != profile.host
             || self.profile.port != profile.port
             || self.profile.database != profile.database
-            || self.profile.auth != profile.auth;
+            || self.profile.auth != profile.auth
+            || self.profile.ssh != profile.ssh;
         self.read_only_session = profile.read_only;
         self.table.set_read_only(profile.read_only, cx);
         self.empty_table.set_read_only(profile.read_only, cx);
@@ -7384,6 +7385,7 @@ mod tests {
             providers: Arc::new(providers),
             ai: ai.clone(),
             startup_warning: None,
+            ssh_host_keys: AppServices::noop_ssh_host_keys(),
         });
         ai
     }
@@ -7506,6 +7508,7 @@ mod tests {
             providers: Arc::new(providers),
             ai: ai.clone(),
             startup_warning: None,
+            ssh_host_keys: AppServices::noop_ssh_host_keys(),
         });
         ai
     }

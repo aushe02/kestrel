@@ -1589,6 +1589,7 @@ mod tests {
             providers: Arc::new(ProviderRegistry::new()),
             ai: ai.clone(),
             startup_warning: None,
+            ssh_host_keys: AppServices::noop_ssh_host_keys(),
         });
         ai
     }

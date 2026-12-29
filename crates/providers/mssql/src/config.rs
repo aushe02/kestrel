@@ -3,10 +3,68 @@
 //! Named instances (`host\INSTANCE`) are passed to tiberius' SQL Browser support: the host is
 //! split, the instance name is set and tiberius resolves the dynamic port over SSRP (UDP 1434).
 
+use std::fmt;
+use std::net::SocketAddr;
+use std::ops::Deref;
+
 use kestrel_core::{
     AuthMethod, ConnectionProfile, CoreError, CoreResult, SecretStore, ServiceKind, TlsMode,
 };
 use tiberius::{AuthMethod as TiberiusAuth, Config, EncryptionLevel};
+
+/// `tiberius` configuration together with the loopback dial target of an active SSH tunnel.
+///
+/// `config` always keeps the original database host so TLS certificate and SPN validation use
+/// the real name; `dial_addr` only redirects the TCP socket to the tunnel listener.
+#[derive(Clone)]
+pub struct MssqlConfig {
+    config: Config,
+    dial_addr: Option<SocketAddr>,
+}
+
+impl MssqlConfig {
+    /// Wraps a direct tiberius configuration that dials `config.get_addr()`.
+    pub fn new(config: Config) -> Self {
+        Self {
+            config,
+            dial_addr: None,
+        }
+    }
+
+    /// Underlying tiberius configuration, preserving the original database hostname.
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// Loopback SSH tunnel address to dial instead of `config.get_addr()`.
+    pub fn dial_addr(&self) -> Option<SocketAddr> {
+        self.dial_addr
+    }
+}
+
+impl From<Config> for MssqlConfig {
+    fn from(config: Config) -> Self {
+        Self::new(config)
+    }
+}
+
+impl Deref for MssqlConfig {
+    type Target = Config;
+
+    fn deref(&self) -> &Self::Target {
+        &self.config
+    }
+}
+
+// The tiberius configuration contains the password, so it must never be printed.
+impl fmt::Debug for MssqlConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MssqlConfig")
+            .field("addr", &self.config.get_addr())
+            .field("dial_addr", &self.dial_addr)
+            .finish_non_exhaustive()
+    }
+}
 
 /// Default SQL Server port.
 pub const DEFAULT_PORT: u16 = 1433;
@@ -50,7 +108,10 @@ pub fn trust_server_certificate(mode: TlsMode) -> bool {
 ///
 /// Only MSSQL profiles are accepted. SQL authentication reads the password from `secrets`;
 /// integrated (Windows) authentication is only available on Windows.
-pub fn build_config(profile: &ConnectionProfile, secrets: &dyn SecretStore) -> CoreResult<Config> {
+pub fn build_config(
+    profile: &ConnectionProfile,
+    secrets: &dyn SecretStore,
+) -> CoreResult<MssqlConfig> {
     if profile.kind != ServiceKind::Mssql {
         return Err(CoreError::InvalidProfile(format!(
             "the MSSQL provider cannot connect {} profiles",
@@ -58,12 +119,21 @@ pub fn build_config(profile: &ConnectionProfile, secrets: &dyn SecretStore) -> C
         )));
     }
 
-    let (host, instance) = split_host(&profile.host);
-    if host.is_empty() {
+    let (parsed_host, instance) = split_host(&profile.host);
+    if parsed_host.is_empty() {
         return Err(CoreError::InvalidProfile(
             "host must not be empty".to_string(),
         ));
     }
+
+    let dial_addr = profile.dial_target()?;
+    // Parse through `network_target` for tunneled profiles so TLS certificate and SPN validation
+    // receive a clean host without IPv6 brackets or an embedded port.
+    let host = if dial_addr.is_some() {
+        profile.network_target()?.0
+    } else {
+        parsed_host
+    };
 
     let mut config = Config::new();
     config.host(&host);
@@ -99,7 +169,7 @@ pub fn build_config(profile: &ConnectionProfile, secrets: &dyn SecretStore) -> C
     }
 
     config.authentication(resolve_auth(profile, secrets)?);
-    Ok(config)
+    Ok(MssqlConfig { config, dial_addr })
 }
 
 /// Resolves the tiberius authentication method for a profile.
@@ -137,7 +207,7 @@ fn windows_auth() -> CoreResult<TiberiusAuth> {
 
 #[cfg(test)]
 mod tests {
-    use kestrel_core::{Environment, InMemorySecretStore, SecretKey};
+    use kestrel_core::{Environment, InMemorySecretStore, SecretKey, SshAuth, SshTunnel};
     use uuid::Uuid;
 
     use super::*;
@@ -146,6 +216,15 @@ mod tests {
         AuthMethod::Credentials {
             username: username.to_string(),
             secret_key: SecretKey::for_profile(Uuid::new_v4()),
+        }
+    }
+
+    fn ssh_tunnel() -> SshTunnel {
+        SshTunnel {
+            host: "bastion.internal".to_string(),
+            port: 22,
+            username: "ops".to_string(),
+            auth: SshAuth::Agent,
         }
     }
 
@@ -311,5 +390,61 @@ mod tests {
         let config = build_config(&profile, &InMemorySecretStore::new())
             .expect("config must build without a stored secret");
         assert_eq!(config.get_addr(), "sql.internal:1433");
+    }
+
+    #[test]
+    fn ssh_profile_without_dial_addr_fails_closed() {
+        let mut profile = profile("sql.internal");
+        profile.ssh = Some(ssh_tunnel());
+
+        match build_config(&profile, &InMemorySecretStore::new()) {
+            Err(CoreError::InvalidProfile(message)) => {
+                assert!(message.contains("SSH tunnel"), "{message}");
+            }
+            other => panic!("expected a fail-closed invalid profile error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn verify_full_over_tunnel_keeps_original_host_and_dials_loopback() {
+        let mut profile = profile("sql.internal");
+        profile.tls = TlsMode::VerifyFull;
+        profile.ssh = Some(ssh_tunnel());
+        let dial_addr: SocketAddr = "127.0.0.1:51433".parse().expect("loopback address");
+        profile.dial_addr = Some(dial_addr);
+
+        let config = build_config(&profile, &InMemorySecretStore::new()).expect("config builds");
+
+        // tiberius uses `config.get_host()` for TLS certificate and SPN validation; only the
+        // TCP socket is redirected to the SSH tunnel listener carried alongside it.
+        assert_eq!(config.config().get_addr(), "sql.internal:1433");
+        assert_eq!(config.dial_addr(), Some(dial_addr));
+    }
+
+    #[test]
+    fn tunneled_hostname_strips_brackets_and_embedded_ports() {
+        for (raw, expected_host) in [
+            ("[::1]", "::1"),
+            ("[::1]:1433", "::1"),
+            ("sql.internal:5433", "sql.internal"),
+        ] {
+            let mut profile = profile(raw);
+            profile.tls = TlsMode::VerifyFull;
+            profile.ssh = Some(ssh_tunnel());
+            let dial_addr: SocketAddr = "127.0.0.1:51433".parse().expect("loopback address");
+            profile.dial_addr = Some(dial_addr);
+
+            let config =
+                build_config(&profile, &InMemorySecretStore::new()).expect("config builds");
+
+            // `Config::get_addr` formats `<host>:<port>`, so this asserts the TLS host has no
+            // brackets and no embedded port from the profile input.
+            assert_eq!(
+                config.config().get_addr(),
+                format!("{expected_host}:{}", DEFAULT_PORT),
+                "{raw}"
+            );
+            assert_eq!(config.dial_addr(), Some(dial_addr), "{raw}");
+        }
     }
 }

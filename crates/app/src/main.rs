@@ -12,8 +12,9 @@ use gpui_kit::{
 use kestrel_ai::OpenAiAssistant;
 use kestrel_core::{
     AiAssistant, InMemoryProfileStore, JsonProfileStore, KeyringSecretStore, ProfileService,
-    ProfileStore, ProviderRegistry, SecretStore,
+    ProfileStore, ProviderFactory, ProviderRegistry, SecretStore,
 };
+use kestrel_ssh::{KnownHostsStore, TunnelManager, TunneledFactory};
 use kestrel_terminal::{PtyBackend, SystemExternalLauncher, TerminalBackend};
 use kestrel_ui::icons::KestrelIcons;
 use kestrel_ui::panels::k8s_terminal_panel::TerminalServices;
@@ -42,7 +43,8 @@ fn init_tracing() {
             "tokio_postgres::simple_query=info"
                 .parse()
                 .expect("valid tracing directive"),
-        );
+        )
+        .add_directive("russh=info".parse().expect("valid tracing directive"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 }
 
@@ -133,12 +135,34 @@ fn main() {
 
     let secrets: Arc<dyn SecretStore> = Arc::new(KeyringSecretStore::default());
     let profiles = Arc::new(ProfileService::new(store, secrets.clone()));
+    let known_hosts = Arc::new(match KnownHostsStore::default_managed_path() {
+        Ok(path) => KnownHostsStore::new(path),
+        Err(err) => {
+            tracing::error!(
+                error = %err,
+                "could not resolve the configuration directory; SSH host keys are disabled"
+            );
+            KnownHostsStore::fail_closed()
+        }
+    });
+    let tunnels = Arc::new(TunnelManager::new(known_hosts.clone()));
     let providers = ProviderRegistry::new();
-    providers.register(Arc::new(kestrel_provider_postgres::PostgresProviderFactory));
-    providers.register(Arc::new(kestrel_provider_mssql::MssqlProviderFactory));
-    providers.register(Arc::new(kestrel_provider_mysql::MySqlProviderFactory));
+    let tunneled = |factory: Arc<dyn ProviderFactory>| -> Arc<dyn ProviderFactory> {
+        Arc::new(TunneledFactory::new(factory, tunnels.clone()))
+    };
+    providers.register(tunneled(Arc::new(
+        kestrel_provider_postgres::PostgresProviderFactory,
+    )));
+    providers.register(tunneled(Arc::new(
+        kestrel_provider_mssql::MssqlProviderFactory,
+    )));
+    providers.register(tunneled(Arc::new(
+        kestrel_provider_mysql::MySqlProviderFactory,
+    )));
     providers.register(Arc::new(kestrel_provider_kubernetes::KubeProviderFactory));
-    providers.register(Arc::new(kestrel_provider_redis::RedisProviderFactory));
+    providers.register(tunneled(Arc::new(
+        kestrel_provider_redis::RedisProviderFactory,
+    )));
     providers.register(Arc::new(kestrel_provider_rabbitmq::RabbitMqProviderFactory));
     providers.register(Arc::new(kestrel_provider_minio::MinioProviderFactory));
     providers.register(Arc::new(kestrel_provider_jenkins::JenkinsProviderFactory));
@@ -164,6 +188,7 @@ fn main() {
         providers: Arc::new(providers),
         ai,
         startup_warning,
+        ssh_host_keys: known_hosts,
     };
 
     gpui_kit::application()
