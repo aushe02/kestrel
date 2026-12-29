@@ -19,6 +19,6 @@ pub mod object_info;
 pub mod provider;
 pub mod sql_admin;
 
-pub use config::build_config;
+pub use config::{MssqlConfig, build_config};
 pub use conn::{MssqlClient, map_tiberius_error};
 pub use provider::{DEFAULT_MAX_ROWS, MAX_ROWS_LIMIT, MssqlProvider, MssqlProviderFactory};

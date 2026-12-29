@@ -5320,6 +5320,7 @@ dependencies = [
  "kestrel-provider-postgres",
  "kestrel-provider-rabbitmq",
  "kestrel-provider-redis",
+ "kestrel-ssh",
  "kestrel-terminal",
  "kestrel-ui",
  "kestrel-updater",

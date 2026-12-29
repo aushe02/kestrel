@@ -40,6 +40,8 @@ pub fn build_config(profile: &ConnectionProfile, password: Option<String>) -> Co
         ));
     }
 
+    let dial_addr = profile.dial_target()?;
+
     let database = profile
         .database
         .as_deref()
@@ -48,9 +50,23 @@ pub fn build_config(profile: &ConnectionProfile, password: Option<String>) -> Co
         .unwrap_or(DEFAULT_DATABASE);
 
     let mut config = Config::new();
+    match dial_addr {
+        Some(addr) => {
+            // `host` stays the original database name so tokio-postgres/rustls verifies the TLS
+            // certificate against it, while `hostaddr` and `port` dial the SSH tunnel listener.
+            // Parse it through `network_target` so `[::1]`, `[::1]:5432` and `db:5433` yield a
+            // clean TLS server name instead of containing brackets or an embedded port.
+            // Cancel tokens copy this socket advice, so cancellations also stay on the tunnel.
+            let (host, _) = profile.network_target()?;
+            config.host(host);
+            config.hostaddr(addr.ip()).port(addr.port());
+        }
+        None => {
+            config.host(profile.host.trim());
+            config.port(profile.port.unwrap_or(DEFAULT_PORT));
+        }
+    }
     config
-        .host(profile.host.trim())
-        .port(profile.port.unwrap_or(DEFAULT_PORT))
         .dbname(database)
         .application_name("kestrel")
         .connect_timeout(CONNECT_TIMEOUT)
@@ -82,7 +98,9 @@ pub fn ssl_mode(mode: ProfileTlsMode) -> SslMode {
 mod tests {
     use std::time::Duration;
 
-    use kestrel_core::{AuthMethod, Environment, SecretKey};
+    use std::net::IpAddr;
+
+    use kestrel_core::{AuthMethod, Environment, SecretKey, SshAuth, SshTunnel};
     use tokio_postgres::config::{Host, SslMode};
     use uuid::Uuid;
 
@@ -92,6 +110,15 @@ mod tests {
         AuthMethod::Credentials {
             username: username.to_string(),
             secret_key: SecretKey::for_profile(Uuid::new_v4()),
+        }
+    }
+
+    fn ssh_tunnel() -> SshTunnel {
+        SshTunnel {
+            host: "bastion.internal".to_string(),
+            port: 22,
+            username: "ops".to_string(),
+            auth: SshAuth::Agent,
         }
     }
 
@@ -212,6 +239,61 @@ mod tests {
             profile.tls = mode;
             let config = build_config(&profile, None).expect("config must build");
             assert_eq!(config.get_ssl_mode(), expected, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn ssh_profile_without_dial_addr_fails_closed() {
+        let mut profile = profile("db.internal", None);
+        profile.ssh = Some(ssh_tunnel());
+
+        match build_config(&profile, None) {
+            Err(CoreError::InvalidProfile(message)) => {
+                assert!(message.contains("SSH tunnel"), "{message}");
+            }
+            other => panic!("expected a fail-closed invalid profile error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn verify_full_over_tunnel_keeps_original_host_and_dials_loopback() {
+        let mut profile = profile("db.internal", Some("app"));
+        profile.tls = ProfileTlsMode::VerifyFull;
+        profile.ssh = Some(ssh_tunnel());
+        profile.dial_addr = Some("127.0.0.1:54321".parse().expect("loopback address"));
+
+        let config = build_config(&profile, Some("s3cret".into())).expect("config must build");
+
+        // tokio-postgres uses `host` as the rustls server name while connecting to `hostaddr`
+        // and `port`, so VerifyFull keeps validating the original database hostname through the
+        // loopback tunnel listener.
+        assert_eq!(tcp_host(&config), "db.internal");
+        assert_eq!(config.get_hostaddrs(), &[IpAddr::from([127, 0, 0, 1])]);
+        assert_eq!(config.get_ports(), &[54321]);
+        assert_eq!(config.get_ssl_mode(), SslMode::Require);
+    }
+
+    #[test]
+    fn tunneled_tls_hostname_strips_brackets_and_embedded_ports() {
+        for (raw, expected) in [
+            ("[::1]", "::1"),
+            ("[::1]:5432", "::1"),
+            ("db.internal:5433", "db.internal"),
+        ] {
+            let mut profile = profile(raw, Some("app"));
+            profile.tls = ProfileTlsMode::VerifyFull;
+            profile.ssh = Some(ssh_tunnel());
+            profile.dial_addr = Some("127.0.0.1:54321".parse().expect("loopback address"));
+
+            let config = build_config(&profile, Some("s3cret".into())).expect("config must build");
+
+            assert_eq!(tcp_host(&config), expected, "{raw}");
+            assert!(
+                rustls::pki_types::ServerName::try_from(expected).is_ok(),
+                "{raw} must be a valid TLS server name"
+            );
+            assert_eq!(config.get_hostaddrs(), &[IpAddr::from([127, 0, 0, 1])]);
+            assert_eq!(config.get_ports(), &[54321]);
         }
     }
 }

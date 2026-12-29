@@ -5,6 +5,7 @@
 //! rejected instead of silently downgrading to plaintext.
 
 use std::fmt;
+use std::net::SocketAddr;
 
 use kestrel_core::{
     AuthMethod, ConnectionProfile, CoreError, CoreResult, SecretStore, ServiceKind,
@@ -62,6 +63,7 @@ impl fmt::Debug for RedisAuth {
 pub struct RedisEndpoint {
     host: String,
     port: u16,
+    dial_addr: Option<SocketAddr>,
     db: u32,
     auth: RedisAuth,
 }
@@ -72,6 +74,7 @@ impl RedisEndpoint {
         Self {
             host: host.into(),
             port,
+            dial_addr: None,
             db,
             auth,
         }
@@ -135,6 +138,7 @@ impl RedisEndpoint {
             ));
         }
 
+        let dial_addr = profile.dial_target()?;
         let port = explicit_port.or(profile.port).unwrap_or(DEFAULT_PORT);
         let db = parse_database(profile.database.as_deref())
             .or(path_db)
@@ -144,19 +148,31 @@ impl RedisEndpoint {
         Ok(Self {
             host: host.to_string(),
             port,
+            dial_addr,
             db,
             auth,
         })
     }
 
-    /// Host name the provider connects to. IPv6 literals keep their brackets.
+    /// Configured host name the provider displays. IPv6 literals keep their brackets.
+    ///
+    /// When an SSH tunnel is active, [`Self::connection_info`] dials [`Self::dial_addr`] instead
+    /// of this host.
     pub fn host(&self) -> &str {
         &self.host
     }
 
-    /// TCP port the provider connects to.
+    /// Configured TCP port the provider displays.
+    ///
+    /// When an SSH tunnel is active, [`Self::connection_info`] dials [`Self::dial_addr`] instead
+    /// of this port.
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// Loopback SSH tunnel address the provider dials instead of `host:port`, if any.
+    pub fn dial_addr(&self) -> Option<SocketAddr> {
+        self.dial_addr
     }
 
     /// Default logical database index of the profile.
@@ -186,8 +202,13 @@ impl RedisEndpoint {
             redis = redis.set_password(password);
         }
 
+        let (host, port) = match self.dial_addr {
+            Some(addr) => (addr.ip().to_string(), addr.port()),
+            None => (self.host.clone(), self.port),
+        };
+
         // A TCP address always converts into connection info without an error.
-        ConnectionAddr::Tcp(self.host.clone(), self.port)
+        ConnectionAddr::Tcp(host, port)
             .into_connection_info()
             .expect("a TCP connection address is always valid")
             .set_redis_settings(redis)
@@ -279,7 +300,9 @@ fn split_host_port(authority: &str) -> (&str, Option<u16>) {
 
 #[cfg(test)]
 mod tests {
-    use kestrel_core::{ConnectionProfile, Environment, InMemorySecretStore, SecretKey, TlsMode};
+    use kestrel_core::{
+        ConnectionProfile, Environment, InMemorySecretStore, SecretKey, SshAuth, SshTunnel, TlsMode,
+    };
     use uuid::Uuid;
 
     use super::*;
@@ -297,6 +320,15 @@ mod tests {
         );
         profile.database = database.map(str::to_string);
         profile
+    }
+
+    fn ssh_tunnel() -> SshTunnel {
+        SshTunnel {
+            host: "bastion.internal".to_string(),
+            port: 22,
+            username: "ops".to_string(),
+            auth: SshAuth::Agent,
+        }
     }
 
     fn store_for(profile: &ConnectionProfile, secret: &str) -> InMemorySecretStore {
@@ -535,5 +567,42 @@ mod tests {
         profile.tls = TlsMode::VerifyFull;
         let secrets = store_for(&profile, "s3cret");
         assert!(RedisEndpoint::from_profile(&profile, &secrets).is_ok());
+    }
+
+    #[test]
+    fn ssh_profile_without_dial_addr_fails_closed() {
+        let mut profile = profile("redis.internal", None);
+        profile.ssh = Some(ssh_tunnel());
+        let secrets = store_for(&profile, "s3cret");
+
+        match RedisEndpoint::from_profile(&profile, &secrets) {
+            Err(CoreError::InvalidProfile(message)) => {
+                assert!(message.contains("SSH tunnel"), "{message}");
+            }
+            other => panic!("expected a fail-closed invalid profile error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tunnel_dial_addr_is_dialed_while_url_keeps_original_host() {
+        let mut profile = profile("redis.internal", Some("1"));
+        profile.port = Some(6380);
+        profile.ssh = Some(ssh_tunnel());
+        let dial_addr: SocketAddr = "127.0.0.1:46379".parse().expect("loopback address");
+        profile.dial_addr = Some(dial_addr);
+        let secrets = store_for(&profile, "s3cret");
+
+        let endpoint = RedisEndpoint::from_profile(&profile, &secrets).expect("endpoint");
+
+        assert_eq!(endpoint.host(), "redis.internal");
+        assert_eq!(endpoint.port(), 6380);
+        assert_eq!(endpoint.dial_addr(), Some(dial_addr));
+        assert_eq!(endpoint.url(), "redis://redis.internal:6380/1");
+        let info = endpoint.connection_info(2);
+        assert_eq!(
+            info.addr(),
+            &ConnectionAddr::Tcp("127.0.0.1".to_string(), 46379)
+        );
+        assert_eq!(info.redis_settings().db(), 2);
     }
 }

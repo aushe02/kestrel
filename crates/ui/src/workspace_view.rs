@@ -338,6 +338,7 @@ fn connection_parameters_changed(left: &ConnectionProfile, right: &ConnectionPro
         || left.auth != right.auth
         || left.tls != right.tls
         || left.read_only != right.read_only
+        || left.ssh != right.ssh
 }
 
 /// Stable map key of one log target.
@@ -6014,6 +6015,18 @@ mod tests {
             connection_parameters_changed(&profile, &tls),
             "changing the TLS mode must reconnect"
         );
+
+        let mut ssh = profile.clone();
+        ssh.ssh = Some(kestrel_core::SshTunnel {
+            host: "bastion.internal".to_string(),
+            port: 22,
+            username: "ops".to_string(),
+            auth: kestrel_core::SshAuth::Agent,
+        });
+        assert!(
+            connection_parameters_changed(&profile, &ssh),
+            "changing the SSH bastion must reconnect"
+        );
     }
 
     #[gpui_kit::test]
@@ -6311,6 +6324,7 @@ mod tests {
                 providers: Arc::new(providers),
                 ai: Arc::new(crate::test_support::TestAiAssistant::new()),
                 startup_warning: None,
+                ssh_host_keys: AppServices::noop_ssh_host_keys(),
             });
         });
         cx.executor().allow_parking();
@@ -6409,6 +6423,7 @@ mod tests {
                 providers: Arc::new(providers),
                 ai: Arc::new(crate::test_support::TestAiAssistant::new()),
                 startup_warning: None,
+                ssh_host_keys: AppServices::noop_ssh_host_keys(),
             });
         });
         cx.executor().allow_parking();
@@ -6566,6 +6581,7 @@ mod tests {
                 providers: Arc::new(providers),
                 ai: Arc::new(crate::test_support::TestAiAssistant::new()),
                 startup_warning: None,
+                ssh_host_keys: AppServices::noop_ssh_host_keys(),
             });
         });
         cx.executor().allow_parking();
@@ -7622,6 +7638,7 @@ mod tests {
                 providers: Arc::new(providers),
                 ai,
                 startup_warning: None,
+                ssh_host_keys: AppServices::noop_ssh_host_keys(),
             });
             if let Some(store) = session_store {
                 cx.set_global(SharedSessionStore(store));

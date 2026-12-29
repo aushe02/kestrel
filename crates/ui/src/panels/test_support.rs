@@ -35,5 +35,6 @@ pub fn install_services(cx: &mut App, factory: Arc<dyn ProviderFactory>) {
         providers: Arc::new(providers),
         ai: Arc::new(crate::test_support::TestAiAssistant::new()),
         startup_warning: None,
+        ssh_host_keys: AppServices::noop_ssh_host_keys(),
     });
 }

@@ -562,6 +562,7 @@ struct ProfileSnapshot {
     name: String,
     environment: kestrel_core::Environment,
     read_only: bool,
+    ssh: Option<kestrel_core::SshTunnel>,
 }
 
 impl ProfileSnapshot {
@@ -576,6 +577,7 @@ impl ProfileSnapshot {
             name: profile.name.clone(),
             environment: profile.environment,
             read_only: profile.read_only,
+            ssh: profile.ssh.clone(),
         }
     }
 }
@@ -2554,6 +2556,7 @@ mod tests {
                 providers: Arc::new(providers),
                 ai: Arc::new(TestAiAssistant::new()),
                 startup_warning: None,
+                ssh_host_keys: AppServices::noop_ssh_host_keys(),
             });
         });
         cx.executor().allow_parking();
