@@ -25,7 +25,7 @@ use kestrel_core::{
     ConnectionProvider, CoreError, CoreResult, Dialect, DocumentProvider, KeyValueProvider,
     LogStreamProvider, ObjectColumn, ObjectDetails, ObjectIndex, ObjectStorageProvider,
     QueueProvider, ResourceKind, ResourceProvider, ResourceSummary, RoutineRef, SequenceRef,
-    ServiceKind, SqlAdminProvider, SqlProvider, TableRef,
+    ServiceKind, SqlAdminProvider, SqlProvider, SshHostKey, TableRef,
 };
 use uuid::Uuid;
 
@@ -379,6 +379,15 @@ pub enum ConnectionEvent {
     StateChanged(Uuid),
     /// Part of a session's catalog was invalidated or reloaded.
     CatalogChanged(Uuid, CatalogScope),
+    /// A connection attempt was refused because the SSH bastion presented an unknown host key.
+    HostKeyUnknown {
+        /// Profile whose connection attempt was refused.
+        profile_id: Uuid,
+        /// Database of the refused secondary session, or `None` for the primary session.
+        database: Option<String>,
+        /// Exact host key that must be verified by the user.
+        host_key: SshHostKey,
+    },
 }
 
 /// Connection status of one session, as shown in the UI.
@@ -948,6 +957,10 @@ impl ConnectionManager {
                 if !is_current {
                     return;
                 }
+                let host_key_unknown = match &err {
+                    CoreError::SshHostKeyUnknown(host_key) => Some((**host_key).clone()),
+                    _ => None,
+                };
                 if let Some(db_session) = self
                     .sessions
                     .get_mut(&id)
@@ -956,6 +969,13 @@ impl ConnectionManager {
                     db_session.state = SessionState::Failed(err.to_string());
                 }
                 cx.emit(ConnectionEvent::StateChanged(id));
+                if let Some(host_key) = host_key_unknown {
+                    cx.emit(ConnectionEvent::HostKeyUnknown {
+                        profile_id: id,
+                        database: Some(database.to_string()),
+                        host_key,
+                    });
+                }
                 cx.notify();
             }
         }
@@ -2111,10 +2131,21 @@ impl ConnectionManager {
                 if !is_current {
                     return;
                 }
+                let host_key_unknown = match &err {
+                    CoreError::SshHostKeyUnknown(host_key) => Some((**host_key).clone()),
+                    _ => None,
+                };
                 if let Some(session) = self.sessions.get_mut(&id) {
                     session.state = SessionState::Failed(err.to_string());
                 }
                 cx.emit(ConnectionEvent::StateChanged(id));
+                if let Some(host_key) = host_key_unknown {
+                    cx.emit(ConnectionEvent::HostKeyUnknown {
+                        profile_id: id,
+                        database: None,
+                        host_key,
+                    });
+                }
                 cx.notify();
             }
         }
@@ -2193,6 +2224,8 @@ fn implicit_default_database(kind: ServiceKind) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
@@ -2207,14 +2240,14 @@ mod tests {
         InMemorySecretStore, PrincipalInfo, ProfileService, ProviderFactory, ProviderRegistry,
         QueryRequest, ResourceDetail, ResourceKind, ResourceRef, ResourceSummary, RoleAttributes,
         RoleInfo, RoutineRef, SecretKey, SecretStore, SequenceRef, ServiceKind, SqlAdminProvider,
-        StatusLevel, TablespaceInfo, TabularResult,
+        SshHostKey, StatusLevel, TablespaceInfo, TabularResult,
     };
     use tokio::sync::Semaphore;
     use tokio::sync::mpsc;
 
     use super::{
-        Catalog, CatalogScope, ConnectionManager, ConnectionStatus, Loadable, TableKey, TableRef,
-        is_primary_database,
+        Catalog, CatalogScope, ConnectionEvent, ConnectionManager, ConnectionStatus, Loadable,
+        TableKey, TableRef, is_primary_database,
     };
     use crate::runtime::TokioRuntime;
     use crate::state::{AppServices, ProfilesModel};
@@ -2386,6 +2419,39 @@ mod tests {
             self.counters.record_connect(profile);
             if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
                 return Err(CoreError::Internal("connection refused".to_string()));
+            }
+            Ok(Arc::new(MockConnection {
+                profile_id: profile.id,
+                kind: profile.kind,
+                read_only: profile.read_only,
+                counters: self.counters.clone(),
+            }))
+        }
+    }
+
+    /// Factory whose first connection attempt reports an unknown SSH host key, then succeeds.
+    struct HostKeyFactory {
+        counters: Arc<Counters>,
+        attempts: Arc<AtomicUsize>,
+        host_key: SshHostKey,
+    }
+
+    #[async_trait]
+    impl ProviderFactory for HostKeyFactory {
+        fn kind(&self) -> ServiceKind {
+            ServiceKind::Postgres
+        }
+
+        async fn connect(
+            &self,
+            profile: &kestrel_core::ConnectionProfile,
+            _secrets: Arc<dyn SecretStore>,
+        ) -> CoreResult<Arc<dyn kestrel_core::ConnectionProvider>> {
+            self.counters.record_connect(profile);
+            if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(CoreError::SshHostKeyUnknown(Box::new(
+                    self.host_key.clone(),
+                )));
             }
             Ok(Arc::new(MockConnection {
                 profile_id: profile.id,
@@ -3785,6 +3851,131 @@ mod tests {
             })
         });
         assert_eq!(counters.connects(), 3);
+    }
+
+    #[gpui_kit::test]
+    fn unknown_host_key_emits_event_clears_connecting_and_allows_retry(cx: &mut TestAppContext) {
+        let counters = Arc::new(Counters::default());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let host_key = SshHostKey {
+            host: "bastion.internal".to_string(),
+            port: 2222,
+            algorithm: "ssh-ed25519".to_string(),
+            fingerprint_sha256: "SHA256:test-fingerprint".to_string(),
+            public_key_openssh: "ssh-ed25519 AAAA".to_string(),
+        };
+        let factory = Arc::new(HostKeyFactory {
+            counters: counters.clone(),
+            attempts: attempts.clone(),
+            host_key: host_key.clone(),
+        });
+        let profile = sample_profile("host-key");
+        let id = profile.id;
+        let (profiles, manager) = build(cx, vec![profile], factory);
+
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let recorded = events.clone();
+        let _subscription = profiles.update(cx, |_, cx| {
+            cx.subscribe(&manager, move |_, _, event: &ConnectionEvent, _| {
+                recorded.borrow_mut().push(event.clone());
+            })
+        });
+
+        manager.update(cx, |manager, cx| manager.ensure_connected(id, cx));
+        settle(cx, |cx| {
+            manager.read_with(cx, |manager, _| {
+                matches!(manager.status(id), ConnectionStatus::Failed(_))
+            })
+        });
+        assert!(
+            !manager.read_with(cx, |manager, _| manager.is_connecting(id)),
+            "a host key failure must not leave the session stuck in Connecting"
+        );
+
+        let recorded = events.borrow();
+        assert!(
+            recorded.contains(&ConnectionEvent::HostKeyUnknown {
+                profile_id: id,
+                database: None,
+                host_key: host_key.clone(),
+            }),
+            "the manager must emit the structured unknown host key event"
+        );
+        assert!(
+            recorded.contains(&ConnectionEvent::StateChanged(id)),
+            "the failed state is still announced through StateChanged"
+        );
+        drop(recorded);
+
+        manager.update(cx, |manager, cx| manager.ensure_connected(id, cx));
+        settle(cx, |cx| {
+            manager.read_with(cx, |manager, _| manager.is_connected(id))
+        });
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "a failed host key attempt can be retried after trusting the key"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn unknown_host_key_on_secondary_database_reports_the_database(cx: &mut TestAppContext) {
+        let counters = Arc::new(Counters::default());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let host_key = SshHostKey {
+            host: "bastion.internal".to_string(),
+            port: 2222,
+            algorithm: "ssh-ed25519".to_string(),
+            fingerprint_sha256: "SHA256:test-fingerprint".to_string(),
+            public_key_openssh: "ssh-ed25519 AAAA".to_string(),
+        };
+        let factory = Arc::new(HostKeyFactory {
+            counters: counters.clone(),
+            attempts: attempts.clone(),
+            host_key: host_key.clone(),
+        });
+        let profile = sample_profile("host-key-database");
+        let id = profile.id;
+        let (profiles, manager) = build(cx, vec![profile], factory);
+
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let recorded = events.clone();
+        let _subscription = profiles.update(cx, |_, cx| {
+            cx.subscribe(&manager, move |_, _, event: &ConnectionEvent, _| {
+                recorded.borrow_mut().push(event.clone());
+            })
+        });
+
+        manager.update(cx, |manager, cx| {
+            manager.ensure_database_connected(id, "analytics".to_string(), cx);
+        });
+        settle(cx, |cx| {
+            manager.read_with(cx, |manager, _| {
+                matches!(
+                    manager.database_status(id, "analytics"),
+                    ConnectionStatus::Failed(_)
+                )
+            })
+        });
+
+        assert!(
+            events.borrow().contains(&ConnectionEvent::HostKeyUnknown {
+                profile_id: id,
+                database: Some("analytics".to_string()),
+                host_key,
+            }),
+            "the database session failure carries its database name"
+        );
+
+        manager.update(cx, |manager, cx| {
+            manager.ensure_database_connected(id, "analytics".to_string(), cx);
+        });
+        settle(cx, |cx| {
+            manager.read_with(cx, |manager, _| {
+                manager.database_status(id, "analytics") == ConnectionStatus::Ready
+            })
+        });
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
 
     #[gpui_kit::test]

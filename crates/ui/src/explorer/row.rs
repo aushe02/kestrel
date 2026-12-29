@@ -569,6 +569,17 @@ pub(super) fn explorer_row(
                             .child(badge),
                     )
                 })
+                .when_some(profile.ssh.as_ref(), |this, ssh| {
+                    let tooltip =
+                        format!("SSH tunnel via {}@{}:{}", ssh.username, ssh.host, ssh.port);
+                    this.child(
+                        compact_tag("SSH", true, &theme)
+                            .id(format!("explorer-ssh-badge-{}", profile.id))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(tooltip.clone()).build(window, cx)
+                            }),
+                    )
+                })
                 .when_some(status_color, |this, color| this.child(status_dot(color)));
             if let Some(actions) = hover_actions(row, &group, selected, &theme, entity, read_only) {
                 element = element.child(actions);

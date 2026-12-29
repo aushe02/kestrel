@@ -1993,6 +1993,7 @@ impl SqlPanel {
                         cx.notify();
                     }
                 }
+                ConnectionEvent::HostKeyUnknown { .. } => {}
             },
         );
         self._subscriptions.push(connection_subscription);

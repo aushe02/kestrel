@@ -60,6 +60,14 @@ Kestrel compiles to a single native binary with GPU-accelerated rendering (`gpui
 - **Optional Kestrel Copilot:** read-only, metadata-only by default (`never_send_row_values: true`) cross-datasource AI assistant with automatic secret and PII redaction plus Production approval gates.
 - **Pure `rustls` + `ring` TLS stack:** zero OpenSSL or `aws-lc-rs` dependencies, verified in CI by `scripts/check-tls-deps.sh`.
 
+## SSH Tunnels
+
+Connect to PostgreSQL, MySQL / MariaDB, SQL Server, and Redis through an SSH bastion configured per connection:
+
+- Authenticate to the bastion with a password stored in the OS keyring, an OpenSSH private key (with an optional stored passphrase), or a running SSH agent.
+- Host keys are verified on first use (TOFU). Unknown keys show their algorithm and SHA-256 fingerprint for confirmation, and trusted keys are written to Kestrel's managed `known_hosts` file. Changed or revoked keys are refused without an override.
+- The forwarded connection listens only on loopback (`127.0.0.1`), but local processes on the same machine can reach that loopback port while the tunnel is open. Keep this in mind with passwordless Redis, where any local process could connect through the forward.
+
 ## Download & Demo Mode
 
 Pre-built binaries for **Windows (x86_64)**, **macOS (Apple Silicon & Intel)**, and **Linux (x86_64 & ARM64)** are published on [GitHub Releases](https://github.com/sequester0/kestrel/releases/latest).
