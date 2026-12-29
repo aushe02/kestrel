@@ -116,7 +116,7 @@ impl SecretStore for InMemorySecretStore {
 /// resolved through this store while every other key falls back to the persisted secret backend.
 pub struct OverlaySecretStore {
     inner: Arc<dyn SecretStore>,
-    override_entry: Option<(SecretKey, String)>,
+    override_entry: Option<(SecretKey, Option<String>)>,
 }
 
 impl OverlaySecretStore {
@@ -136,7 +136,18 @@ impl OverlaySecretStore {
     ) -> Self {
         Self {
             inner,
-            override_entry: Some((key, secret.into())),
+            override_entry: Some((key, Some(secret.into()))),
+        }
+    }
+
+    /// Wraps `inner` and hides `key` as if no secret were stored, without deleting it.
+    ///
+    /// Used by "test connection" when the form asks to clear a stored password before the
+    /// profile is saved.
+    pub fn without_secret(inner: Arc<dyn SecretStore>, key: SecretKey) -> Self {
+        Self {
+            inner,
+            override_entry: Some((key, None)),
         }
     }
 }
@@ -150,7 +161,7 @@ impl SecretStore for OverlaySecretStore {
         if let Some((overridden_key, secret)) = &self.override_entry
             && overridden_key == key
         {
-            return Ok(Some(secret.clone()));
+            return Ok(secret.clone());
         }
         self.inner.get(key)
     }
@@ -232,6 +243,21 @@ mod tests {
 
         let fallback = OverlaySecretStore::new(inner.clone());
         assert_eq!(fallback.get(&key).unwrap().as_deref(), Some("stored"));
+    }
+
+    #[test]
+    fn overlay_without_secret_hides_the_key_without_deleting_it() {
+        let inner = Arc::new(InMemorySecretStore::new());
+        let key = SecretKey::for_profile(Uuid::new_v4());
+        inner.set(&key, "stored").unwrap();
+
+        let overlay = OverlaySecretStore::without_secret(inner.clone(), key.clone());
+        assert_eq!(overlay.get(&key).unwrap(), None);
+        assert_eq!(
+            inner.get(&key).unwrap().as_deref(),
+            Some("stored"),
+            "hiding a secret must not delete the persisted entry"
+        );
     }
 
     #[test]

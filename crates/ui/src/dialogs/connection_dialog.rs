@@ -75,6 +75,30 @@ fn non_empty(value: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
+/// Whether an empty password is valid for `kind` with the given username.
+///
+/// Redis may run without authentication and MongoDB connects unauthenticated when no username is
+/// supplied, so both allow an empty password only while the username field is empty. A non-empty
+/// username (a Redis ACL user or a MongoDB user) always requires a password.
+fn password_is_optional_for(kind: ServiceKind, username: &str) -> bool {
+    kind.allows_empty_password() && username.trim().is_empty()
+}
+
+/// Whether the keyring entry referenced by an edited profile is known to exist.
+///
+/// The secret value itself is never stored in the form; this state only distinguishes an
+/// unchecked key from a confirmed present or missing entry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StoredSecretState {
+    /// Not probed yet. Treated like [`Self::Present`] until the lookup completes.
+    #[default]
+    Unknown,
+    /// The secret store returned a value (or the lookup failed, so assume it exists).
+    Present,
+    /// The secret store confirmed that no entry exists for the profile's secret key.
+    Absent,
+}
+
 /// Pure, window-independent state of the add/edit form.
 #[derive(Debug, Clone)]
 pub struct ConnectionFormData {
@@ -116,6 +140,10 @@ pub struct ConnectionFormData {
     pub is_edit: bool,
     /// Keyring key of the existing secret, kept when no new secret is typed.
     pub existing_secret_key: Option<SecretKey>,
+    /// Whether the keyring entry behind `existing_secret_key` is present, absent or not checked.
+    pub stored_secret_state: StoredSecretState,
+    /// Whether the user asked to delete the stored secret when saving this profile.
+    pub clear_stored_secret: bool,
     /// Free-form tags preserved from the edited profile.
     pub tags: Vec<String>,
     /// Explorer database visibility preserved from the edited profile.
@@ -157,6 +185,8 @@ impl ConnectionFormData {
             write_confirmation: false,
             is_edit: false,
             existing_secret_key: None,
+            stored_secret_state: StoredSecretState::Unknown,
+            clear_stored_secret: false,
             tags: Vec::new(),
             visible_databases: None,
             color: None,
@@ -216,6 +246,8 @@ impl ConnectionFormData {
             write_confirmation: false,
             is_edit: true,
             existing_secret_key: profile.auth.secret_key().cloned(),
+            stored_secret_state: StoredSecretState::Unknown,
+            clear_stored_secret: false,
             tags: profile.tags.clone(),
             visible_databases: profile.visible_databases.clone(),
             color: profile.color,
@@ -238,6 +270,9 @@ impl ConnectionFormData {
         self.kind = kind;
         // A database whitelist belongs to one service kind; switching kinds invalidates it.
         self.visible_databases = None;
+        if !kind.allows_empty_password() {
+            self.clear_stored_secret = false;
+        }
         if port_untouched {
             self.port = kind
                 .default_port()
@@ -288,10 +323,55 @@ impl ConnectionFormData {
         env_style::requires_write_confirmation(self.environment, self.read_only)
     }
 
+    /// Whether the password/token field may be left empty for the selected service.
+    pub fn password_is_optional(&self) -> bool {
+        self.auth_kind == AuthKind::Credentials
+            && password_is_optional_for(self.kind, &self.username)
+    }
+
+    /// Whether the edited profile has a keyring entry that saving can keep.
+    ///
+    /// Unknown keys are treated as present until the edit dialog's background probe confirms
+    /// that the entry is missing.
+    pub fn has_stored_secret(&self) -> bool {
+        self.existing_secret_key.is_some() && self.stored_secret_state != StoredSecretState::Absent
+    }
+
+    /// Placeholder for the password/token input, reflecting whether a stored secret can be kept.
+    pub fn secret_placeholder(&self) -> &'static str {
+        if self.has_stored_secret() {
+            "•••• (unchanged)"
+        } else if self.password_is_optional() {
+            "Optional password"
+        } else {
+            "Password or token"
+        }
+    }
+
+    /// Updates the typed secret and drops a pending clear request once a replacement is typed.
+    pub fn set_secret(&mut self, secret: impl Into<String>) {
+        self.secret = secret.into();
+        if !self.secret.is_empty() {
+            self.clear_stored_secret = false;
+        }
+    }
+
+    /// Whether saving this form must delete the profile's existing stored secret.
+    ///
+    /// Clearing only applies to kinds that allow a missing password, only to an existing stored
+    /// secret, and only when no replacement password was typed.
+    pub fn clears_stored_secret(&self) -> bool {
+        self.clear_stored_secret
+            && self.kind.allows_empty_password()
+            && self.has_stored_secret()
+            && self.secret.is_empty()
+    }
+
     /// Validates the form and builds the profile plus the optional new secret.
     ///
     /// An empty secret in edit mode is reported as `None`, which keeps the existing keyring entry
-    /// untouched. The returned profile has never had a secret read into it.
+    /// untouched unless [`Self::clears_stored_secret`] is true. The returned profile has never had
+    /// a secret read into it.
     pub fn to_profile(&self) -> Result<(ConnectionProfile, Option<String>), Vec<FieldError>> {
         let mut errors = Vec::new();
 
@@ -342,10 +422,17 @@ impl ConnectionFormData {
         }
 
         let uses_secret = matches!(self.auth_kind, AuthKind::Credentials | AuthKind::ApiToken);
-        // A stored secret may only satisfy the requirement if this profile already had one. An
-        // edit form whose profile used Windows authentication or kubeconfig has no secret to fall
-        // back to, so switching it to a secret-backed method requires typing one.
-        if uses_secret && self.existing_secret_key.is_none() && self.secret.is_empty() {
+        let clears_stored_secret = self.clears_stored_secret();
+        let has_secret =
+            !self.secret.is_empty() || (self.has_stored_secret() && !clears_stored_secret);
+        // Redis servers may run without authentication and MongoDB connects unauthenticated when
+        // no username is entered, so an empty password is accepted for those cases only while no
+        // username is set. A stored secret may only satisfy the requirement if this profile
+        // already had one and the form does not ask to clear it. An edit form whose profile used
+        // Windows authentication or kubeconfig has no secret to fall back to, so switching it to
+        // a secret-backed method requires typing one.
+        let password_optional = self.password_is_optional();
+        if uses_secret && !has_secret && !password_optional {
             errors.push(FieldError::new(
                 FormField::Secret,
                 "A password or token is required.",
@@ -455,11 +542,7 @@ impl ConnectionInputs {
         window: &mut Window,
         cx: &mut Context<ConnectionDialogView>,
     ) -> Self {
-        let secret_placeholder = if form.is_edit {
-            "•••• (unchanged)"
-        } else {
-            "Password or token"
-        };
+        let secret_placeholder = form.secret_placeholder();
         let host_placeholder = if form.kind == ServiceKind::MongoDb {
             "hostname or mongodb+srv://…"
         } else {
@@ -624,6 +707,60 @@ impl ConnectionDialogView {
                 }
             },
         ));
+        // Keep the password label in sync with the optionality rules for usernames.
+        this._subscriptions.push(cx.subscribe(
+            &this.inputs.username,
+            |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.form.username = this.inputs.username.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        ));
+        // Typing a replacement password supersedes a pending "clear stored password" request.
+        this._subscriptions.push(cx.subscribe(
+            &this.inputs.secret,
+            |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let secret = this.inputs.secret.read(cx).value().to_string();
+                    this.form.set_secret(secret);
+                    cx.notify();
+                }
+            },
+        ));
+        // A profile saved without a password still records its secret key, so probe the keyring
+        // off the UI thread to tell "kept password" apart from "no stored secret". Only the
+        // presence state is returned; the secret value is dropped on the background executor.
+        if let Some(key) = this.form.existing_secret_key.clone() {
+            let secrets = this.secrets.clone();
+            let secret_input = this.inputs.secret.clone();
+            let window_handle = window.window_handle();
+            let probe = cx.background_executor().spawn(async move {
+                match secrets.get(&key) {
+                    Ok(Some(_)) | Err(_) => StoredSecretState::Present,
+                    Ok(None) => StoredSecretState::Absent,
+                }
+            });
+            cx.spawn(async move |this, cx| {
+                let state = probe.await;
+                let placeholder = this.update(cx, |this, cx| {
+                    this.form.stored_secret_state = state;
+                    if state == StoredSecretState::Absent {
+                        this.form.clear_stored_secret = false;
+                    }
+                    cx.notify();
+                    this.form.secret_placeholder()
+                });
+                if let Ok(placeholder) = placeholder {
+                    let _ = window_handle.update(cx, |_, window, cx| {
+                        secret_input.update(cx, |input, cx| {
+                            input.set_placeholder(placeholder, window, cx);
+                        });
+                    });
+                }
+            })
+            .detach();
+        }
         this.refresh_kube_contexts(cx);
         this
     }
@@ -652,7 +789,7 @@ impl ConnectionDialogView {
                 .update(cx, |input, cx| input.set_value(user, window, cx));
         }
         if let Some(password) = password.filter(|password| !password.is_empty()) {
-            self.form.secret = password.clone();
+            self.form.set_secret(password.clone());
             self.inputs
                 .secret
                 .update(cx, |input, cx| input.set_value(password, window, cx));
@@ -766,7 +903,8 @@ impl ConnectionDialogView {
         self.form.database = self.inputs.database.read(cx).value().to_string();
         self.form.auth_source = self.inputs.auth_source.read(cx).value().to_string();
         self.form.username = self.inputs.username.read(cx).value().to_string();
-        self.form.secret = self.inputs.secret.read(cx).value().to_string();
+        self.form
+            .set_secret(self.inputs.secret.read(cx).value().to_string());
         self.form.kubeconfig_path = self.inputs.kubeconfig_path.read(cx).value().to_string();
         self.form.kube_context = self.inputs.kube_context.read(cx).value().to_string();
     }
@@ -796,6 +934,7 @@ impl ConnectionDialogView {
         self.sync_form(cx);
         self.save_error = None;
 
+        let clear_stored_secret = self.form.clears_stored_secret();
         let (profile, secret) = match self.form.to_profile() {
             Ok(values) => values,
             Err(errors) => {
@@ -808,9 +947,9 @@ impl ConnectionDialogView {
         self.errors.clear();
         self.saving = true;
         cx.notify();
-        let task = self
-            .profiles
-            .update(cx, |model, cx| model.save(profile, secret, cx));
+        let task = self.profiles.update(cx, |model, cx| {
+            model.save_with_secret_removal(profile, secret, clear_stored_secret, cx)
+        });
         let dialog_id = self.dialog_id;
         let window_handle = window.window_handle();
 
@@ -849,6 +988,7 @@ impl ConnectionDialogView {
             return;
         }
 
+        let clear_stored_secret = self.form.clears_stored_secret();
         let (profile, secret) = match self.form.to_profile() {
             Ok(values) => values,
             Err(errors) => {
@@ -861,12 +1001,21 @@ impl ConnectionDialogView {
 
         let providers = self.providers.clone();
         // A secret typed into the form has not been saved yet, so overlay it on the persisted
-        // secret backend for this test only.
-        let secrets: Arc<dyn SecretStore> = match (secret, profile.auth.secret_key().cloned()) {
-            (Some(secret), Some(key)) => Arc::new(OverlaySecretStore::with_secret(
+        // secret backend for this test only. A pending clear hides the stored secret instead of
+        // falling back to it.
+        let secrets: Arc<dyn SecretStore> = match (
+            secret,
+            profile.auth.secret_key().cloned(),
+            clear_stored_secret,
+        ) {
+            (Some(secret), Some(key), _) => Arc::new(OverlaySecretStore::with_secret(
                 self.secrets.clone(),
                 key,
                 secret,
+            )),
+            (None, Some(key), true) => Arc::new(OverlaySecretStore::without_secret(
+                self.secrets.clone(),
+                key,
             )),
             _ => self.secrets.clone(),
         };
@@ -1115,6 +1264,17 @@ impl Render for ConnectionDialogView {
         let accent = env_style::accent_color(environment, cx);
         let host_text = self.inputs.host.read(cx).value().to_string();
         let mongo_uri_mode = kind == ServiceKind::MongoDb && mongo_uri::is_mongo_uri(&host_text);
+        let username_text = self.inputs.username.read(cx).value().to_string();
+        let password_optional =
+            auth_kind == AuthKind::Credentials && password_is_optional_for(kind, &username_text);
+        let password_label = if password_optional {
+            "Password (optional)"
+        } else {
+            "Password"
+        };
+        let can_clear_stored_secret =
+            is_edit && self.form.has_stored_secret() && kind.allows_empty_password();
+        let clear_stored_secret = self.form.clear_stored_secret;
 
         let mut environment_row = h_flex().flex_wrap().items_center().gap_2();
         for environment in Environment::ALL {
@@ -1212,24 +1372,53 @@ impl Render for ConnectionDialogView {
             });
 
         let auth_fields: AnyElement = match auth_kind {
-            AuthKind::Credentials => h_flex()
-                .gap_3()
-                .items_start()
-                .w_full()
-                .min_w_0()
-                .child(div().flex_1().min_w_0().child(labeled(
-                    "Username",
-                    Input::new(&self.inputs.username).w_full(),
-                    self.error_for(FormField::Username),
-                    cx,
-                )))
-                .child(div().flex_1().min_w_0().child(labeled(
-                    "Password",
-                    Input::new(&self.inputs.secret).w_full().mask_toggle(),
-                    self.error_for(FormField::Secret),
-                    cx,
-                )))
-                .into_any_element(),
+            AuthKind::Credentials => {
+                let mut fields = v_flex().gap_2().w_full().min_w_0().child(
+                    h_flex()
+                        .gap_3()
+                        .items_start()
+                        .w_full()
+                        .min_w_0()
+                        .child(div().flex_1().min_w_0().child(labeled(
+                            "Username",
+                            Input::new(&self.inputs.username).w_full(),
+                            self.error_for(FormField::Username),
+                            cx,
+                        )))
+                        .child(div().flex_1().min_w_0().child(labeled(
+                            password_label,
+                            Input::new(&self.inputs.secret).w_full().mask_toggle(),
+                            self.error_for(FormField::Secret),
+                            cx,
+                        ))),
+                );
+                if can_clear_stored_secret {
+                    fields = fields.child(
+                        v_flex()
+                            .gap_1()
+                            .w_full()
+                            .min_w_0()
+                            .child(
+                                Checkbox::new("connection-clear-stored-secret")
+                                    .checked(clear_stored_secret)
+                                    .label("Clear stored password")
+                                    .on_change(cx.listener(|this, checked, _, cx| {
+                                        this.form.clear_stored_secret = *checked;
+                                        this.clear_field_error(FormField::Secret, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .pl(px(24.))
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Save without a password and remove the stored secret."),
+                            ),
+                    );
+                }
+                fields.into_any_element()
+            }
             AuthKind::ApiToken => v_flex()
                 .gap_3()
                 .w_full()
@@ -1476,23 +1665,31 @@ impl Render for ConnectionDialogView {
             )
             .into_any_element();
 
-        let mut auth_children =
-            vec![
-                v_flex()
-                    .gap_2()
-                    .w_full()
-                    .min_w_0()
-                    .child(section_label("Authentication", cx))
-                    .child(auth_row)
-                    .child(auth_fields)
-                    .when(is_edit, |this| {
-                        this.child(div().text_xs().text_color(theme.muted_foreground).child(
-                            "Leave the password/token field empty to keep the stored secret.",
-                        ))
-                    })
-                    .into_any_element(),
-                safety_row,
-            ];
+        let mut auth_children = vec![
+            v_flex()
+                .gap_2()
+                .w_full()
+                .min_w_0()
+                .child(section_label("Authentication", cx))
+                .child(auth_row)
+                .child(auth_fields)
+                .when(is_edit && self.form.has_stored_secret(), |this| {
+                    let hint = if can_clear_stored_secret {
+                        "Leave the password field empty to keep the stored secret, or check \
+                             Clear stored password to remove it."
+                    } else {
+                        "Leave the password/token field empty to keep the stored secret."
+                    };
+                    this.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(hint),
+                    )
+                })
+                .into_any_element(),
+            safety_row,
+        ];
         if needs_confirmation {
             auth_children.push(
                 v_flex()
@@ -1744,7 +1941,7 @@ fn open_connection_dialog_inner(
 
 #[cfg(test)]
 mod tests {
-    use super::{ConnectionFormData, FormField};
+    use super::{ConnectionFormData, FormField, StoredSecretState};
     use kestrel_core::{
         AuthKind, AuthMethod, ConnectionColor, ConnectionProfile, Environment, SecretKey,
         ServiceKind, TlsMode,
@@ -2035,6 +2232,292 @@ mod tests {
         let (profile, _) = form.to_profile().expect("redis form");
         assert_eq!(profile.kind, ServiceKind::Redis);
         assert_eq!(profile.port, Some(6379));
+    }
+
+    #[test]
+    fn passwordless_redis_profile_has_no_secret() {
+        let mut form = ConnectionFormData::for_kind(ServiceKind::Redis);
+        form.name = "cache".to_string();
+        form.host = "localhost".to_string();
+        form.username = String::new();
+        form.secret = String::new();
+
+        assert!(form.password_is_optional());
+        let (profile, secret) = form.to_profile().expect("passwordless redis form");
+        assert_eq!(secret, None);
+        assert_eq!(profile.kind, ServiceKind::Redis);
+        assert!(matches!(
+            profile.auth,
+            AuthMethod::Credentials { ref username, .. } if username.is_empty()
+        ));
+
+        // A Redis ACL username is not the implicit `default` user and requires a password.
+        form.username = "app".to_string();
+        assert!(!form.password_is_optional());
+        let errors = form.to_profile().unwrap_err();
+        assert!(
+            errors.iter().any(|error| error.field == FormField::Secret),
+            "{errors:?}"
+        );
+
+        form.username = "   ".to_string();
+        assert!(form.to_profile().is_ok());
+    }
+
+    #[test]
+    fn redis_password_only_and_acl_credentials_still_work() {
+        let mut form = ConnectionFormData::for_kind(ServiceKind::Redis);
+        form.name = "cache".to_string();
+        form.host = "localhost".to_string();
+        form.username = String::new();
+        form.secret = "only-a-password".to_string();
+
+        let (profile, secret) = form.to_profile().expect("password-only redis form");
+        assert_eq!(secret.as_deref(), Some("only-a-password"));
+        assert!(matches!(
+            profile.auth,
+            AuthMethod::Credentials { ref username, .. } if username.is_empty()
+        ));
+
+        form.username = "app".to_string();
+        form.secret = "s3cret".to_string();
+        let (profile, secret) = form.to_profile().expect("acl redis form");
+        assert_eq!(secret.as_deref(), Some("s3cret"));
+        assert!(matches!(
+            profile.auth,
+            AuthMethod::Credentials { ref username, .. } if username == "app"
+        ));
+    }
+
+    #[test]
+    fn editing_redis_profile_can_clear_the_stored_password() {
+        let mut profile = ConnectionProfile::new(
+            "cache",
+            ServiceKind::Redis,
+            Environment::Dev,
+            "localhost",
+            AuthMethod::Credentials {
+                username: "app".to_string(),
+                secret_key: SecretKey::for_profile(Uuid::nil()),
+            },
+        );
+        let key = SecretKey::for_profile(profile.id);
+        profile.auth = AuthMethod::Credentials {
+            username: "app".to_string(),
+            secret_key: key.clone(),
+        };
+        let mut form = ConnectionFormData::from_profile(&profile);
+        assert!(form.existing_secret_key.is_some());
+        assert!(!form.clears_stored_secret());
+
+        // Leaving the field empty keeps the stored secret unless clearing is requested.
+        let (kept_profile, secret) = form.to_profile().expect("edit form");
+        assert_eq!(secret, None);
+        assert!(!form.clears_stored_secret());
+        assert_eq!(kept_profile.auth.secret_key(), Some(&key));
+        assert_eq!(
+            kept_profile.auth.secret_key(),
+            form.existing_secret_key.as_ref()
+        );
+
+        form.clear_stored_secret = true;
+        assert!(form.clears_stored_secret());
+        // Clearing leaves no password, so a Redis ACL username is only valid once removed.
+        let errors = form.to_profile().unwrap_err();
+        assert!(
+            errors.iter().any(|error| error.field == FormField::Secret),
+            "{errors:?}"
+        );
+        form.username.clear();
+        let (cleared_profile, secret) = form.to_profile().expect("clear stored password");
+        assert_eq!(secret, None, "clearing must not write a new secret");
+        assert_eq!(cleared_profile.auth.secret_key(), Some(&key));
+
+        // A newly typed password replaces the stored one instead of deleting it.
+        form.username = "app".to_string();
+        form.set_secret("rotated");
+        assert!(!form.clears_stored_secret());
+        let (_, secret) = form.to_profile().expect("replace stored password");
+        assert_eq!(secret.as_deref(), Some("rotated"));
+    }
+
+    #[test]
+    fn typing_a_new_password_clears_a_pending_clear_request() {
+        let mut profile = ConnectionProfile::new(
+            "cache",
+            ServiceKind::Redis,
+            Environment::Dev,
+            "localhost",
+            AuthMethod::Credentials {
+                username: String::new(),
+                secret_key: SecretKey::for_profile(Uuid::nil()),
+            },
+        );
+        let key = SecretKey::for_profile(profile.id);
+        profile.auth = AuthMethod::Credentials {
+            username: String::new(),
+            secret_key: key,
+        };
+        let mut form = ConnectionFormData::from_profile(&profile);
+        form.clear_stored_secret = true;
+        assert!(form.clears_stored_secret());
+
+        form.set_secret("rotated");
+        assert!(
+            !form.clear_stored_secret,
+            "typing a password unchecks clear"
+        );
+        assert!(!form.clears_stored_secret());
+        assert_eq!(form.secret, "rotated");
+
+        form.set_secret(String::new());
+        assert!(!form.clear_stored_secret);
+    }
+
+    #[test]
+    fn editing_saved_passwordless_profiles_with_absent_secret_requires_username_password() {
+        for kind in [ServiceKind::MongoDb, ServiceKind::Redis] {
+            let mut profile = ConnectionProfile::new(
+                "saved",
+                kind,
+                Environment::Dev,
+                "localhost",
+                AuthMethod::Credentials {
+                    username: String::new(),
+                    secret_key: SecretKey::for_profile(Uuid::nil()),
+                },
+            );
+            let key = SecretKey::for_profile(profile.id);
+            profile.auth = AuthMethod::Credentials {
+                username: String::new(),
+                secret_key: key,
+            };
+            let mut form = ConnectionFormData::from_profile(&profile);
+            assert!(form.existing_secret_key.is_some());
+            assert_eq!(form.stored_secret_state, StoredSecretState::Unknown);
+            assert!(
+                form.has_stored_secret(),
+                "{kind:?}: an unchecked key is treated as present"
+            );
+            assert_eq!(form.secret_placeholder(), "•••• (unchanged)");
+
+            // Until the probe confirms the entry is missing, a username can keep relying on it.
+            form.username = "app".to_string();
+            assert!(
+                form.to_profile().is_ok(),
+                "{kind:?}: unknown counts as stored"
+            );
+            form.username.clear();
+
+            form.stored_secret_state = StoredSecretState::Absent;
+            assert!(!form.has_stored_secret(), "{kind:?}");
+            assert_eq!(form.secret_placeholder(), "Optional password", "{kind:?}");
+            form.clear_stored_secret = true;
+            assert!(!form.clears_stored_secret(), "{kind:?}");
+
+            // Keeping the username empty saves a passwordless profile.
+            let (saved, secret) = form.to_profile().expect("passwordless edit");
+            assert_eq!(secret, None, "{kind:?}");
+            assert_eq!(saved.kind, kind);
+            assert_eq!(saved.auth.secret_key(), form.existing_secret_key.as_ref());
+
+            // Adding a username without a password is rejected when no secret is stored.
+            form.username = "app".to_string();
+            assert_eq!(form.secret_placeholder(), "Password or token", "{kind:?}");
+            let errors = form.to_profile().unwrap_err();
+            assert!(
+                errors.iter().any(|error| error.field == FormField::Secret),
+                "{kind:?}: {errors:?}"
+            );
+
+            form.set_secret("typed");
+            let (_, secret) = form.to_profile().expect("username with password");
+            assert_eq!(secret.as_deref(), Some("typed"), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn mongodb_allows_an_empty_password_only_without_a_username() {
+        let mut form = ConnectionFormData::for_kind(ServiceKind::MongoDb);
+        form.name = "mongo".to_string();
+        form.host = "mongo.internal".to_string();
+        form.username = String::new();
+        form.secret = String::new();
+
+        assert!(form.password_is_optional());
+        let (profile, secret) = form.to_profile().expect("unauthenticated mongo form");
+        assert_eq!(secret, None);
+        assert_eq!(profile.kind, ServiceKind::MongoDb);
+
+        form.username = "app".to_string();
+        assert!(!form.password_is_optional());
+        let errors = form.to_profile().unwrap_err();
+        assert!(
+            errors.iter().any(|error| error.field == FormField::Secret),
+            "{errors:?}"
+        );
+
+        form.username = "   ".to_string();
+        assert!(form.to_profile().is_ok());
+
+        form.username = "app".to_string();
+        form.secret = "secret".to_string();
+        let (_, secret) = form.to_profile().expect("authenticated mongo form");
+        assert_eq!(secret.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn clearing_a_mongodb_password_with_a_username_is_rejected() {
+        let mut profile = ConnectionProfile::new(
+            "mongo",
+            ServiceKind::MongoDb,
+            Environment::Dev,
+            "mongo.internal",
+            AuthMethod::Credentials {
+                username: "app".to_string(),
+                secret_key: SecretKey::for_profile(Uuid::nil()),
+            },
+        );
+        let key = SecretKey::for_profile(profile.id);
+        profile.auth = AuthMethod::Credentials {
+            username: "app".to_string(),
+            secret_key: key,
+        };
+        let mut form = ConnectionFormData::from_profile(&profile);
+        form.clear_stored_secret = true;
+
+        let errors = form.to_profile().unwrap_err();
+        assert!(
+            errors.iter().any(|error| error.field == FormField::Secret),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn other_services_still_require_a_secret() {
+        for kind in [
+            ServiceKind::Postgres,
+            ServiceKind::Mssql,
+            ServiceKind::MySql,
+            ServiceKind::RabbitMq,
+            ServiceKind::Minio,
+            ServiceKind::Jenkins,
+        ] {
+            let mut form = ConnectionFormData::for_kind(kind);
+            form.name = "service".to_string();
+            form.host = "localhost".to_string();
+            form.username = "app".to_string();
+            form.secret = String::new();
+
+            assert!(!form.password_is_optional(), "{kind:?}");
+            let errors = form
+                .to_profile()
+                .expect_err("a password or token must be required");
+            assert!(
+                errors.iter().any(|error| error.field == FormField::Secret),
+                "{kind:?}: {errors:?}"
+            );
+        }
     }
 
     #[test]

@@ -161,8 +161,24 @@ impl ProfilesModel {
         new_secret: Option<String>,
         cx: &mut Context<Self>,
     ) -> Task<CoreResult<()>> {
+        self.save_with_secret_removal(profile, new_secret, false, cx)
+    }
+
+    /// Persists a profile, optionally storing a new secret or removing the stored secret.
+    ///
+    /// `remove_existing_secret` deletes the profile's current keyring entry when no new secret
+    /// is supplied, which is how a passwordless connection clears a previously saved password.
+    pub fn save_with_secret_removal(
+        &mut self,
+        profile: ConnectionProfile,
+        new_secret: Option<String>,
+        remove_existing_secret: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<CoreResult<()>> {
         let service = AppServices::global(cx).profile_service();
-        let task = runtime::spawn_blocking_io(cx, move || service.save(profile, new_secret));
+        let task = runtime::spawn_blocking_io(cx, move || {
+            service.save_with_secret_removal(profile, new_secret, remove_existing_secret)
+        });
 
         cx.spawn(async move |this, cx| {
             let result = task.await;
