@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use gpui_kit::{App, Context, EventEmitter, Global, Task};
 use kestrel_core::{
-    AiAssistant, ConnectionProfile, CoreError, CoreResult, ProfileService, ProviderRegistry,
-    SecretStore, SshHostKey, SshHostKeyStore,
+    AiAssistant, ConnectionProfile, CoreError, CoreResult, ProfileSecretChanges, ProfileService,
+    ProviderRegistry, SecretStore, SshHostKey, SshHostKeyStore,
 };
 use uuid::Uuid;
 
@@ -197,6 +197,43 @@ impl ProfilesModel {
         let service = AppServices::global(cx).profile_service();
         let task = runtime::spawn_blocking_io(cx, move || {
             service.save_with_secret_removal(profile, new_secret, remove_existing_secret)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            match &result {
+                Ok(()) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.set_status(StatusMessage::success("Connection saved"), cx);
+                        this.reload(cx);
+                    });
+                }
+                Err(err) => {
+                    let message = err.to_string();
+                    let _ = this.update(cx, |this, cx| {
+                        this.set_status(StatusMessage::error(message), cx);
+                    });
+                }
+            }
+            result
+        })
+    }
+
+    /// Persists a profile together with atomic secret changes for the primary credential and the
+    /// SSH tunnel credential.
+    ///
+    /// Orphaned secrets from the previous profile version (disabling SSH, switching auth method)
+    /// are cleaned up by [`ProfileService::save_with_secrets`]. A failed save never overwrites
+    /// the profile list; a successful one triggers a reload.
+    pub fn save_with_secrets(
+        &mut self,
+        profile: ConnectionProfile,
+        changes: ProfileSecretChanges,
+        cx: &mut Context<Self>,
+    ) -> Task<CoreResult<()>> {
+        let service = AppServices::global(cx).profile_service();
+        let task = runtime::spawn_blocking_io(cx, move || {
+            service.save_with_secrets(profile, changes).map(|_| ())
         });
 
         cx.spawn(async move |this, cx| {

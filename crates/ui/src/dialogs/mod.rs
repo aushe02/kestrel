@@ -10,11 +10,12 @@ pub mod principal_dialog;
 pub mod prod_query_confirm_dialog;
 pub mod role_dialog;
 pub mod service_picker_dialog;
+pub mod ssh_host_key_dialog;
 
 pub use ai_settings_dialog::{AiSettingsDialogView, AiSettingsForm, open_ai_settings_dialog};
 pub use connection_dialog::{
-    ConnectionDialogView, ConnectionFormData, FieldError, FormField, open_edit_connection_dialog,
-    open_new_connection_dialog,
+    ConnectionDialogView, ConnectionFormData, FieldError, FormField, SshAuthKind,
+    open_edit_connection_dialog, open_new_connection_dialog,
 };
 pub use database_picker_dialog::{
     DatabasePickerDialogView, DatabasePickerState, open_database_picker_dialog,
@@ -43,4 +44,8 @@ pub use service_picker_dialog::{
     ServicePickerDialogView, ServicePickerImportCallback, ServicePickerState,
     open_service_picker_dialog, open_service_picker_dialog_with_import,
     open_service_picker_dialog_with_imports,
+};
+pub use ssh_host_key_dialog::{
+    HostKeyDialogAction, HostKeyPromptQueue, PendingHostKeyPrompt, PendingHostKeyRetry,
+    SshHostKeyDialogView, open_ssh_host_key_dialog,
 };

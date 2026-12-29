@@ -3,6 +3,7 @@
 //! The form *logic* lives in [`ConnectionFormData`], which has no window or entity dependency so
 //! it can be unit-tested headlessly. The view below only binds those fields to GPUI widgets.
 
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,15 +14,16 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
-    v_flex,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, Theme, WindowExt as _,
+    h_flex, v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use kestrel_core::mongo_uri;
 use kestrel_core::{
-    AuthKind, AuthMethod, ConnectionColor, ConnectionProfile, Environment, OverlaySecretStore,
-    ProfileField, ProviderRegistry, SecretKey, SecretStore, ServiceKind, SshTunnel, TlsMode,
+    AuthKind, AuthMethod, ConnectionColor, ConnectionProfile, CoreError, Environment,
+    OverlaySecretStore, ProfileField, ProfileSecretChanges, ProviderRegistry, SecretChange,
+    SecretKey, SecretStore, ServiceKind, SshAuth, SshHostKey, SshTunnel, TlsMode,
 };
 use uuid::Uuid;
 
@@ -48,6 +50,16 @@ pub enum FormField {
     KubeContext,
     /// Production write confirmation checkbox.
     Confirmation,
+    /// SSH bastion host.
+    SshHost,
+    /// SSH bastion port.
+    SshPort,
+    /// SSH bastion username.
+    SshUsername,
+    /// SSH password.
+    SshSecret,
+    /// SSH private key path.
+    SshKeyPath,
     /// A cross-field problem reported by [`ConnectionProfile::validate`].
     Profile,
 }
@@ -99,8 +111,34 @@ pub enum StoredSecretState {
     Absent,
 }
 
+/// Authentication method for an SSH bastion.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SshAuthKind {
+    /// Password stored in the secret backend.
+    #[default]
+    Password,
+    /// OpenSSH private key on disk, optionally protected by a passphrase.
+    PrivateKey,
+    /// Delegate authentication to a running SSH agent.
+    Agent,
+}
+
+impl SshAuthKind {
+    /// All selectable SSH authentication methods.
+    pub const ALL: [Self; 3] = [Self::Password, Self::PrivateKey, Self::Agent];
+
+    /// Human-readable label shown in the form.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Password => "Password",
+            Self::PrivateKey => "Private Key",
+            Self::Agent => "SSH Agent",
+        }
+    }
+}
+
 /// Pure, window-independent state of the add/edit form.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ConnectionFormData {
     /// Profile id. Preserved in edit mode and pre-generated in add mode.
     pub id: Uuid,
@@ -150,8 +188,85 @@ pub struct ConnectionFormData {
     pub visible_databases: Option<Vec<String>>,
     /// Optional accent color chosen for the connection.
     pub color: Option<ConnectionColor>,
-    /// SSH bastion preserved from the edited profile until the SSH form is available.
-    pub ssh: Option<SshTunnel>,
+    /// Whether the connection should be reached through an SSH tunnel.
+    pub ssh_enabled: bool,
+    /// SSH bastion host name or address.
+    pub ssh_host: String,
+    /// SSH bastion port as typed by the user.
+    pub ssh_port: String,
+    /// SSH bastion username.
+    pub ssh_username: String,
+    /// Selected SSH authentication method.
+    pub ssh_auth_kind: SshAuthKind,
+    /// New SSH password. Always empty in edit mode.
+    pub ssh_password: String,
+    /// Whether the keyring entry behind `existing_ssh_password_key` is present or absent.
+    pub ssh_password_state: StoredSecretState,
+    /// Keyring key of an existing SSH password, kept when no new password is typed.
+    pub existing_ssh_password_key: Option<SecretKey>,
+    /// Path to the SSH private key file.
+    pub ssh_key_path: String,
+    /// New SSH private key passphrase. Always empty in edit mode.
+    pub ssh_passphrase: String,
+    /// Whether the keyring entry behind `existing_ssh_passphrase_key` is present or absent.
+    pub ssh_passphrase_state: StoredSecretState,
+    /// Keyring key of an existing SSH private key passphrase.
+    pub existing_ssh_passphrase_key: Option<SecretKey>,
+    /// Whether the user asked to delete the stored SSH passphrase when saving.
+    pub clear_stored_ssh_passphrase: bool,
+}
+
+impl fmt::Debug for ConnectionFormData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted = |value: &str| {
+            if value.is_empty() { "" } else { "[REDACTED]" }
+        };
+        f.debug_struct("ConnectionFormData")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("environment", &self.environment)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("database", &self.database)
+            .field("auth_source", &self.auth_source)
+            .field("auth_kind", &self.auth_kind)
+            .field("username", &self.username)
+            .field("secret", &redacted(&self.secret))
+            .field("kubeconfig_path", &self.kubeconfig_path)
+            .field("kube_context", &self.kube_context)
+            .field("read_only", &self.read_only)
+            .field("tls", &self.tls)
+            .field("read_only_user_override", &self.read_only_user_override)
+            .field("write_confirmation", &self.write_confirmation)
+            .field("is_edit", &self.is_edit)
+            .field("existing_secret_key", &self.existing_secret_key)
+            .field("stored_secret_state", &self.stored_secret_state)
+            .field("clear_stored_secret", &self.clear_stored_secret)
+            .field("tags", &self.tags)
+            .field("visible_databases", &self.visible_databases)
+            .field("color", &self.color)
+            .field("ssh_enabled", &self.ssh_enabled)
+            .field("ssh_host", &self.ssh_host)
+            .field("ssh_port", &self.ssh_port)
+            .field("ssh_username", &self.ssh_username)
+            .field("ssh_auth_kind", &self.ssh_auth_kind)
+            .field("ssh_password", &redacted(&self.ssh_password))
+            .field("ssh_password_state", &self.ssh_password_state)
+            .field("existing_ssh_password_key", &self.existing_ssh_password_key)
+            .field("ssh_key_path", &self.ssh_key_path)
+            .field("ssh_passphrase", &redacted(&self.ssh_passphrase))
+            .field("ssh_passphrase_state", &self.ssh_passphrase_state)
+            .field(
+                "existing_ssh_passphrase_key",
+                &self.existing_ssh_passphrase_key,
+            )
+            .field(
+                "clear_stored_ssh_passphrase",
+                &self.clear_stored_ssh_passphrase,
+            )
+            .finish()
+    }
 }
 
 impl Default for ConnectionFormData {
@@ -192,7 +307,19 @@ impl ConnectionFormData {
             tags: Vec::new(),
             visible_databases: None,
             color: None,
-            ssh: None,
+            ssh_enabled: false,
+            ssh_host: String::new(),
+            ssh_port: "22".to_string(),
+            ssh_username: String::new(),
+            ssh_auth_kind: SshAuthKind::Password,
+            ssh_password: String::new(),
+            ssh_password_state: StoredSecretState::Unknown,
+            existing_ssh_password_key: None,
+            ssh_key_path: String::new(),
+            ssh_passphrase: String::new(),
+            ssh_passphrase_state: StoredSecretState::Unknown,
+            existing_ssh_passphrase_key: None,
+            clear_stored_ssh_passphrase: false,
         }
     }
 
@@ -220,6 +347,58 @@ impl ConnectionFormData {
             AuthMethod::Credentials { username, .. } => {
                 (username.clone(), String::new(), String::new())
             }
+        };
+
+        let (
+            ssh_enabled,
+            ssh_host,
+            ssh_port,
+            ssh_username,
+            ssh_auth_kind,
+            ssh_key_path,
+            existing_ssh_password_key,
+            existing_ssh_passphrase_key,
+        ) = match &profile.ssh {
+            Some(ssh) => {
+                let (auth_kind, key_path, password_key, passphrase_key) = match &ssh.auth {
+                    SshAuth::Password { secret_key } => (
+                        SshAuthKind::Password,
+                        String::new(),
+                        Some(secret_key.clone()),
+                        None,
+                    ),
+                    SshAuth::PrivateKey {
+                        path,
+                        passphrase_secret_key,
+                    } => (
+                        SshAuthKind::PrivateKey,
+                        path.clone(),
+                        None,
+                        passphrase_secret_key.clone(),
+                    ),
+                    SshAuth::Agent => (SshAuthKind::Agent, String::new(), None, None),
+                };
+                (
+                    true,
+                    ssh.host.clone(),
+                    ssh.port.to_string(),
+                    ssh.username.clone(),
+                    auth_kind,
+                    key_path,
+                    password_key,
+                    passphrase_key,
+                )
+            }
+            None => (
+                false,
+                String::new(),
+                "22".to_string(),
+                String::new(),
+                SshAuthKind::Password,
+                String::new(),
+                None,
+                None,
+            ),
         };
 
         Self {
@@ -254,7 +433,19 @@ impl ConnectionFormData {
             tags: profile.tags.clone(),
             visible_databases: profile.visible_databases.clone(),
             color: profile.color,
-            ssh: profile.ssh.clone(),
+            ssh_enabled,
+            ssh_host,
+            ssh_port,
+            ssh_username,
+            ssh_auth_kind,
+            ssh_password: String::new(),
+            ssh_password_state: StoredSecretState::Unknown,
+            existing_ssh_password_key,
+            ssh_key_path,
+            ssh_passphrase: String::new(),
+            ssh_passphrase_state: StoredSecretState::Unknown,
+            existing_ssh_passphrase_key,
+            clear_stored_ssh_passphrase: false,
         }
     }
 
@@ -371,12 +562,85 @@ impl ConnectionFormData {
             && self.secret.is_empty()
     }
 
+    /// Switches the SSH authentication method, dropping a pending clear-passphrase request.
+    pub fn set_ssh_auth_kind(&mut self, auth_kind: SshAuthKind) {
+        if self.ssh_auth_kind == auth_kind {
+            return;
+        }
+        self.ssh_auth_kind = auth_kind;
+        self.clear_stored_ssh_passphrase = false;
+    }
+
+    /// Whether the edited profile has an SSH password keyring entry that saving can keep.
+    pub fn has_stored_ssh_password(&self) -> bool {
+        self.existing_ssh_password_key.is_some()
+            && self.ssh_password_state != StoredSecretState::Absent
+    }
+
+    /// Placeholder for the SSH password input.
+    pub fn ssh_password_placeholder(&self) -> &'static str {
+        if self.has_stored_ssh_password() {
+            "•••• (unchanged)"
+        } else {
+            "Password"
+        }
+    }
+
+    /// Updates the typed SSH password.
+    pub fn set_ssh_password(&mut self, password: impl Into<String>) {
+        self.ssh_password = password.into();
+    }
+
+    /// Whether the edited profile has an SSH passphrase keyring entry that saving can keep.
+    pub fn has_stored_ssh_passphrase(&self) -> bool {
+        self.existing_ssh_passphrase_key.is_some()
+            && self.ssh_passphrase_state != StoredSecretState::Absent
+    }
+
+    /// Placeholder for the SSH private key passphrase input.
+    pub fn ssh_passphrase_placeholder(&self) -> &'static str {
+        if self.has_stored_ssh_passphrase() {
+            "•••• (unchanged)"
+        } else {
+            "Passphrase (optional)"
+        }
+    }
+
+    /// Updates the typed SSH passphrase and unchecks a pending "clear stored passphrase" request.
+    pub fn set_ssh_passphrase(&mut self, passphrase: impl Into<String>) {
+        self.ssh_passphrase = passphrase.into();
+        if !self.ssh_passphrase.is_empty() {
+            self.clear_stored_ssh_passphrase = false;
+        }
+    }
+
+    /// Whether saving this form must delete a stored SSH passphrase.
+    pub fn clears_stored_ssh_passphrase(&self) -> bool {
+        self.clear_stored_ssh_passphrase
+            && self.ssh_auth_kind == SshAuthKind::PrivateKey
+            && self.has_stored_ssh_passphrase()
+            && self.ssh_passphrase.is_empty()
+    }
+
     /// Validates the form and builds the profile plus the optional new secret.
     ///
     /// An empty secret in edit mode is reported as `None`, which keeps the existing keyring entry
     /// untouched unless [`Self::clears_stored_secret`] is true. The returned profile has never had
     /// a secret read into it.
     pub fn to_profile(&self) -> Result<(ConnectionProfile, Option<String>), Vec<FieldError>> {
+        let (profile, changes) = self.to_profile_with_secret_changes()?;
+        let secret = match changes.primary {
+            SecretChange::Set(secret) => Some(secret),
+            SecretChange::Keep | SecretChange::Clear => None,
+        };
+        Ok((profile, secret))
+    }
+
+    /// Validates the form and builds the profile plus secret changes for the primary credential
+    /// and the SSH tunnel credential.
+    pub fn to_profile_with_secret_changes(
+        &self,
+    ) -> Result<(ConnectionProfile, ProfileSecretChanges), Vec<FieldError>> {
         let mut errors = Vec::new();
 
         let name = self.name.trim();
@@ -450,6 +714,78 @@ impl ConnectionFormData {
             ));
         }
 
+        let ssh_requested = self.ssh_enabled && self.kind.supports_ssh_tunnel();
+        let mut ssh_config: Option<(String, u16, String)> = None;
+        if ssh_requested {
+            let ssh_host = self.ssh_host.trim();
+            if ssh_host.is_empty() {
+                errors.push(FieldError::new(FormField::SshHost, "SSH host is required."));
+            }
+
+            let ssh_port = match self.ssh_port.trim().parse::<u16>() {
+                Ok(port) if port >= 1 => port,
+                _ => {
+                    errors.push(FieldError::new(
+                        FormField::SshPort,
+                        "SSH port must be a number between 1 and 65535.",
+                    ));
+                    0
+                }
+            };
+
+            let ssh_username = self.ssh_username.trim();
+            if ssh_username.is_empty() {
+                errors.push(FieldError::new(
+                    FormField::SshUsername,
+                    "SSH username is required.",
+                ));
+            }
+
+            match self.ssh_auth_kind {
+                SshAuthKind::Password => {
+                    if self.ssh_password.is_empty() && !self.has_stored_ssh_password() {
+                        errors.push(FieldError::new(
+                            FormField::SshSecret,
+                            "SSH password is required.",
+                        ));
+                    }
+                }
+                SshAuthKind::PrivateKey => {
+                    if self.ssh_key_path.trim().is_empty() {
+                        errors.push(FieldError::new(
+                            FormField::SshKeyPath,
+                            "SSH private key path is required.",
+                        ));
+                    }
+                }
+                SshAuthKind::Agent => {}
+            }
+
+            if self.kind == ServiceKind::Postgres && host.starts_with('/') {
+                errors.push(FieldError::new(
+                    FormField::Host,
+                    "PostgreSQL Unix socket hosts cannot be used through an SSH tunnel.",
+                ));
+            }
+            if self.kind == ServiceKind::Mssql {
+                let has_instance = host
+                    .split_once('\\')
+                    .is_some_and(|(_, instance)| !instance.trim().is_empty());
+                if has_instance && matches!(port, None | Some(1433)) {
+                    errors.push(FieldError::new(
+                        FormField::Host,
+                        "MSSQL named instances use the SQL Browser service over UDP, which \
+                         cannot be forwarded through an SSH tunnel; enter an explicit non-1433 \
+                         TCP port",
+                    ));
+                }
+            }
+
+            if !ssh_host.is_empty() && ssh_port >= 1 && !ssh_username.is_empty() {
+                ssh_config = Some((ssh_host.to_string(), ssh_port, ssh_username.to_string()));
+            }
+        }
+
         if !errors.is_empty() {
             return Err(errors);
         }
@@ -490,6 +826,42 @@ impl ConnectionFormData {
             _ => None,
         };
 
+        let ssh = ssh_config.map(|(host, port, username)| {
+            let auth = match self.ssh_auth_kind {
+                SshAuthKind::Password => SshAuth::Password {
+                    secret_key: self
+                        .existing_ssh_password_key
+                        .clone()
+                        .unwrap_or_else(|| SecretKey::for_ssh_password(self.id)),
+                },
+                SshAuthKind::PrivateKey => {
+                    let passphrase_secret_key = if !self.ssh_passphrase.is_empty() {
+                        Some(
+                            self.existing_ssh_passphrase_key
+                                .clone()
+                                .unwrap_or_else(|| SecretKey::for_ssh_passphrase(self.id)),
+                        )
+                    } else if self.has_stored_ssh_passphrase() && !self.clear_stored_ssh_passphrase
+                    {
+                        self.existing_ssh_passphrase_key.clone()
+                    } else {
+                        None
+                    };
+                    SshAuth::PrivateKey {
+                        path: self.ssh_key_path.trim().to_string(),
+                        passphrase_secret_key,
+                    }
+                }
+                SshAuthKind::Agent => SshAuth::Agent,
+            };
+            SshTunnel {
+                host,
+                port,
+                username,
+                auth,
+            }
+        });
+
         let profile = ConnectionProfile {
             id: self.id,
             name: name.to_string(),
@@ -505,7 +877,7 @@ impl ConnectionFormData {
             tags: self.tags.clone(),
             visible_databases: self.visible_databases.clone(),
             color: self.color,
-            ssh: self.ssh.clone(),
+            ssh,
             dial_addr: None,
         };
 
@@ -513,12 +885,104 @@ impl ConnectionFormData {
             return Err(vec![FieldError::new(FormField::Profile, err.to_string())]);
         }
 
-        let new_secret = uses_secret
-            .then(|| self.secret.clone())
-            .filter(|secret| !secret.is_empty());
+        let primary = if uses_secret && !self.secret.is_empty() {
+            SecretChange::Set(self.secret.clone())
+        } else if clears_stored_secret {
+            SecretChange::Clear
+        } else {
+            SecretChange::Keep
+        };
 
-        Ok((profile, new_secret))
+        let has_previous_ssh_secret =
+            self.existing_ssh_password_key.is_some() || self.existing_ssh_passphrase_key.is_some();
+        let ssh_change = match &profile.ssh {
+            Some(tunnel) => match &tunnel.auth {
+                SshAuth::Password { .. } => {
+                    if !self.ssh_password.is_empty() {
+                        SecretChange::Set(self.ssh_password.clone())
+                    } else {
+                        SecretChange::Keep
+                    }
+                }
+                SshAuth::PrivateKey {
+                    passphrase_secret_key,
+                    ..
+                } => {
+                    if !self.ssh_passphrase.is_empty() {
+                        SecretChange::Set(self.ssh_passphrase.clone())
+                    } else if self.clears_stored_ssh_passphrase()
+                        || (passphrase_secret_key.is_none() && has_previous_ssh_secret)
+                    {
+                        SecretChange::Clear
+                    } else {
+                        SecretChange::Keep
+                    }
+                }
+                SshAuth::Agent => {
+                    if has_previous_ssh_secret {
+                        SecretChange::Clear
+                    } else {
+                        SecretChange::Keep
+                    }
+                }
+            },
+            None => {
+                if has_previous_ssh_secret {
+                    SecretChange::Clear
+                } else {
+                    SecretChange::Keep
+                }
+            }
+        };
+
+        Ok((
+            profile,
+            ProfileSecretChanges {
+                primary,
+                ssh: ssh_change,
+            },
+        ))
     }
+}
+
+/// Builds the secret store used by `Test Connection`, overlaying unsaved primary and SSH secrets
+/// (and hiding pending clears) on top of the persisted secret backend.
+fn test_secret_store(
+    base: Arc<dyn SecretStore>,
+    profile: &ConnectionProfile,
+    changes: &ProfileSecretChanges,
+) -> Arc<dyn SecretStore> {
+    let mut overrides: Vec<(SecretKey, Option<String>)> = Vec::new();
+    if let Some(key) = profile.auth.secret_key().cloned() {
+        match &changes.primary {
+            SecretChange::Set(secret) => overrides.push((key, Some(secret.clone()))),
+            SecretChange::Clear => overrides.push((key, None)),
+            SecretChange::Keep => {}
+        }
+    }
+    if let Some(key) = profile
+        .ssh
+        .as_ref()
+        .and_then(|ssh| ssh.secret_key())
+        .cloned()
+    {
+        match &changes.ssh {
+            SecretChange::Set(secret) => overrides.push((key, Some(secret.clone()))),
+            SecretChange::Clear => overrides.push((key, None)),
+            SecretChange::Keep => {}
+        }
+    }
+    if overrides.is_empty() {
+        return base;
+    }
+    let mut store = OverlaySecretStore::new(base);
+    for (key, value) in overrides {
+        store = match value {
+            Some(secret) => store.and_secret(key, secret),
+            None => store.and_hidden(key),
+        };
+    }
+    Arc::new(store)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -528,6 +992,7 @@ enum TestState {
     Testing,
     Passed(String),
     Failed(String),
+    HostKeyUnknown(Box<SshHostKey>),
 }
 
 struct ConnectionInputs {
@@ -540,6 +1005,12 @@ struct ConnectionInputs {
     secret: Entity<InputState>,
     kubeconfig_path: Entity<InputState>,
     kube_context: Entity<InputState>,
+    ssh_host: Entity<InputState>,
+    ssh_port: Entity<InputState>,
+    ssh_username: Entity<InputState>,
+    ssh_password: Entity<InputState>,
+    ssh_key_path: Entity<InputState>,
+    ssh_passphrase: Entity<InputState>,
 }
 
 impl ConnectionInputs {
@@ -554,6 +1025,8 @@ impl ConnectionInputs {
         } else {
             "Host or URL"
         };
+        let ssh_password_placeholder = form.ssh_password_placeholder();
+        let ssh_passphrase_placeholder = form.ssh_passphrase_placeholder();
 
         Self {
             name: cx.new(|cx| {
@@ -606,6 +1079,36 @@ impl ConnectionInputs {
                     .placeholder("Context name")
                     .default_value(form.kube_context.clone())
             }),
+            ssh_host: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Bastion host")
+                    .default_value(form.ssh_host.clone())
+            }),
+            ssh_port: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("22")
+                    .default_value(form.ssh_port.clone())
+            }),
+            ssh_username: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("SSH username")
+                    .default_value(form.ssh_username.clone())
+            }),
+            ssh_password: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(ssh_password_placeholder)
+                    .masked(true)
+            }),
+            ssh_key_path: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("~/.ssh/id_ed25519")
+                    .default_value(form.ssh_key_path.clone())
+            }),
+            ssh_passphrase: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(ssh_passphrase_placeholder)
+                    .masked(true)
+            }),
         }
     }
 }
@@ -630,6 +1133,8 @@ pub struct ConnectionDialogView {
     save_error: Option<String>,
     saving: bool,
     test_state: TestState,
+    /// Monotonic counter that discards test results started before an edit or newer test.
+    test_generation: u64,
     dialog_id: Option<DialogId>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -669,6 +1174,7 @@ impl ConnectionDialogView {
             save_error: None,
             saving: false,
             test_state: TestState::Idle,
+            test_generation: 0,
             dialog_id: None,
             focus_handle: cx.focus_handle(),
             _subscriptions: Vec::new(),
@@ -680,6 +1186,7 @@ impl ConnectionDialogView {
             |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.refresh_kube_contexts(cx);
+                    this.invalidate_test_state(cx);
                 }
             },
         ));
@@ -692,6 +1199,11 @@ impl ConnectionDialogView {
             (this.inputs.username.clone(), FormField::Username),
             (this.inputs.secret.clone(), FormField::Secret),
             (this.inputs.kube_context.clone(), FormField::KubeContext),
+            (this.inputs.ssh_host.clone(), FormField::SshHost),
+            (this.inputs.ssh_port.clone(), FormField::SshPort),
+            (this.inputs.ssh_username.clone(), FormField::SshUsername),
+            (this.inputs.ssh_password.clone(), FormField::SshSecret),
+            (this.inputs.ssh_key_path.clone(), FormField::SshKeyPath),
         ];
         for (input, field) in field_inputs {
             this._subscriptions.push(cx.subscribe(
@@ -699,6 +1211,9 @@ impl ConnectionDialogView {
                 move |this, _, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Change) {
                         this.clear_field_error(field, cx);
+                        if field != FormField::Name {
+                            this.invalidate_test_state(cx);
+                        }
                     }
                 },
             ));
@@ -734,6 +1249,63 @@ impl ConnectionDialogView {
                 }
             },
         ));
+        this._subscriptions.push(cx.subscribe(
+            &this.inputs.ssh_host,
+            |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.form.ssh_host = this.inputs.ssh_host.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        ));
+        this._subscriptions.push(cx.subscribe(
+            &this.inputs.ssh_port,
+            |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.form.ssh_port = this.inputs.ssh_port.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        ));
+        this._subscriptions.push(cx.subscribe(
+            &this.inputs.ssh_username,
+            |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.form.ssh_username = this.inputs.ssh_username.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        ));
+        this._subscriptions.push(cx.subscribe(
+            &this.inputs.ssh_password,
+            |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let password = this.inputs.ssh_password.read(cx).value().to_string();
+                    this.form.set_ssh_password(password);
+                    cx.notify();
+                }
+            },
+        ));
+        this._subscriptions.push(cx.subscribe(
+            &this.inputs.ssh_key_path,
+            |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.form.ssh_key_path = this.inputs.ssh_key_path.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        ));
+        this._subscriptions.push(cx.subscribe(
+            &this.inputs.ssh_passphrase,
+            |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let passphrase = this.inputs.ssh_passphrase.read(cx).value().to_string();
+                    this.form.set_ssh_passphrase(passphrase);
+                    this.invalidate_test_state(cx);
+                    cx.notify();
+                }
+            },
+        ));
         // A profile saved without a password still records its secret key, so probe the keyring
         // off the UI thread to tell "kept password" apart from "no stored secret". Only the
         // presence state is returned; the secret value is dropped on the background executor.
@@ -760,6 +1332,63 @@ impl ConnectionDialogView {
                 if let Ok(placeholder) = placeholder {
                     let _ = window_handle.update(cx, |_, window, cx| {
                         secret_input.update(cx, |input, cx| {
+                            input.set_placeholder(placeholder, window, cx);
+                        });
+                    });
+                }
+            })
+            .detach();
+        }
+        if let Some(key) = this.form.existing_ssh_password_key.clone() {
+            let secrets = this.secrets.clone();
+            let ssh_password_input = this.inputs.ssh_password.clone();
+            let window_handle = window.window_handle();
+            let probe = cx.background_executor().spawn(async move {
+                match secrets.get(&key) {
+                    Ok(Some(_)) | Err(_) => StoredSecretState::Present,
+                    Ok(None) => StoredSecretState::Absent,
+                }
+            });
+            cx.spawn(async move |this, cx| {
+                let state = probe.await;
+                let placeholder = this.update(cx, |this, cx| {
+                    this.form.ssh_password_state = state;
+                    cx.notify();
+                    this.form.ssh_password_placeholder()
+                });
+                if let Ok(placeholder) = placeholder {
+                    let _ = window_handle.update(cx, |_, window, cx| {
+                        ssh_password_input.update(cx, |input, cx| {
+                            input.set_placeholder(placeholder, window, cx);
+                        });
+                    });
+                }
+            })
+            .detach();
+        }
+        if let Some(key) = this.form.existing_ssh_passphrase_key.clone() {
+            let secrets = this.secrets.clone();
+            let ssh_passphrase_input = this.inputs.ssh_passphrase.clone();
+            let window_handle = window.window_handle();
+            let probe = cx.background_executor().spawn(async move {
+                match secrets.get(&key) {
+                    Ok(Some(_)) | Err(_) => StoredSecretState::Present,
+                    Ok(None) => StoredSecretState::Absent,
+                }
+            });
+            cx.spawn(async move |this, cx| {
+                let state = probe.await;
+                let placeholder = this.update(cx, |this, cx| {
+                    this.form.ssh_passphrase_state = state;
+                    if state == StoredSecretState::Absent {
+                        this.form.clear_stored_ssh_passphrase = false;
+                    }
+                    cx.notify();
+                    this.form.ssh_passphrase_placeholder()
+                });
+                if let Ok(placeholder) = placeholder {
+                    let _ = window_handle.update(cx, |_, window, cx| {
+                        ssh_passphrase_input.update(cx, |input, cx| {
                             input.set_placeholder(placeholder, window, cx);
                         });
                     });
@@ -876,13 +1505,75 @@ impl ConnectionDialogView {
         self.inputs
             .kube_context
             .update(cx, |input, cx| input.set_value(context, window, cx));
+        self.invalidate_test_state(cx);
         cx.notify();
     }
 
     /// Selects the TLS enforcement mode.
     fn select_tls_mode(&mut self, tls: TlsMode, cx: &mut Context<Self>) {
         self.form.tls = tls;
+        self.invalidate_test_state(cx);
         cx.notify();
+    }
+
+    /// Enables or disables the SSH tunnel section.
+    fn select_ssh_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.form.ssh_enabled = enabled;
+        if !enabled {
+            self.clear_field_error(FormField::SshHost, cx);
+            self.clear_field_error(FormField::SshPort, cx);
+            self.clear_field_error(FormField::SshUsername, cx);
+            self.clear_field_error(FormField::SshSecret, cx);
+            self.clear_field_error(FormField::SshKeyPath, cx);
+        }
+        self.invalidate_test_state(cx);
+        cx.notify();
+    }
+
+    /// Selects the SSH authentication method.
+    fn select_ssh_auth_kind(&mut self, auth_kind: SshAuthKind, cx: &mut Context<Self>) {
+        self.form.set_ssh_auth_kind(auth_kind);
+        self.clear_field_error(FormField::SshSecret, cx);
+        self.clear_field_error(FormField::SshKeyPath, cx);
+        self.invalidate_test_state(cx);
+        cx.notify();
+    }
+
+    /// Opens a file picker for the SSH private key path.
+    fn browse_ssh_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(SharedString::from("Select SSH private key")),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let paths = match receiver.await {
+                Ok(Ok(Some(paths))) => paths,
+                Ok(Ok(None)) | Err(_) => return,
+                Ok(Err(error)) => {
+                    let _ = this.update_in(cx, |this, _window, cx| {
+                        this.save_error = Some(format!("Could not open the file picker: {error}"));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let path = path.to_string_lossy().to_string();
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.form.ssh_key_path = path.clone();
+                this.inputs.ssh_key_path.update(cx, |input, cx| {
+                    input.set_value(path.clone(), window, cx);
+                });
+                this.clear_field_error(FormField::SshKeyPath, cx);
+                this.invalidate_test_state(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Error message for a form field, if validation reported one.
@@ -915,11 +1606,20 @@ impl ConnectionDialogView {
             .set_secret(self.inputs.secret.read(cx).value().to_string());
         self.form.kubeconfig_path = self.inputs.kubeconfig_path.read(cx).value().to_string();
         self.form.kube_context = self.inputs.kube_context.read(cx).value().to_string();
+        self.form.ssh_host = self.inputs.ssh_host.read(cx).value().to_string();
+        self.form.ssh_port = self.inputs.ssh_port.read(cx).value().to_string();
+        self.form.ssh_username = self.inputs.ssh_username.read(cx).value().to_string();
+        self.form
+            .set_ssh_password(self.inputs.ssh_password.read(cx).value().to_string());
+        self.form.ssh_key_path = self.inputs.ssh_key_path.read(cx).value().to_string();
+        self.form
+            .set_ssh_passphrase(self.inputs.ssh_passphrase.read(cx).value().to_string());
     }
 
     fn select_environment(&mut self, environment: Environment, cx: &mut Context<Self>) {
         self.form.set_environment(environment);
         self.clear_field_error(FormField::Confirmation, cx);
+        self.invalidate_test_state(cx);
         cx.notify();
     }
 
@@ -927,7 +1627,20 @@ impl ConnectionDialogView {
         self.form.auth_kind = auth_kind;
         self.clear_field_error(FormField::Profile, cx);
         self.refresh_kube_contexts(cx);
+        self.invalidate_test_state(cx);
         cx.notify();
+    }
+
+    /// Bumps the test generation and clears any pending test result or host-key prompt.
+    ///
+    /// Any edit to a connection parameter invalidates an in-flight `Test Connection` result and
+    /// dismisses a host-key prompt that described the previous configuration.
+    fn invalidate_test_state(&mut self, cx: &mut Context<Self>) {
+        self.test_generation = self.test_generation.wrapping_add(1);
+        if !matches!(self.test_state, TestState::Idle) {
+            self.test_state = TestState::Idle;
+            cx.notify();
+        }
     }
 
     /// Validates the form and starts saving. The dialog closes when the save completes.
@@ -942,8 +1655,7 @@ impl ConnectionDialogView {
         self.sync_form(cx);
         self.save_error = None;
 
-        let clear_stored_secret = self.form.clears_stored_secret();
-        let (profile, secret) = match self.form.to_profile() {
+        let (profile, changes) = match self.form.to_profile_with_secret_changes() {
             Ok(values) => values,
             Err(errors) => {
                 self.errors = errors;
@@ -956,7 +1668,7 @@ impl ConnectionDialogView {
         self.saving = true;
         cx.notify();
         let task = self.profiles.update(cx, |model, cx| {
-            model.save_with_secret_removal(profile, secret, clear_stored_secret, cx)
+            model.save_with_secrets(profile, changes, cx)
         });
         let dialog_id = self.dialog_id;
         let window_handle = window.window_handle();
@@ -986,6 +1698,8 @@ impl ConnectionDialogView {
 
     fn test_connection(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.sync_form(cx);
+        self.test_generation = self.test_generation.wrapping_add(1);
+        let generation = self.test_generation;
 
         if !self.providers.supports(self.form.kind) {
             self.test_state = TestState::Failed(format!(
@@ -996,8 +1710,7 @@ impl ConnectionDialogView {
             return;
         }
 
-        let clear_stored_secret = self.form.clears_stored_secret();
-        let (profile, secret) = match self.form.to_profile() {
+        let (profile, changes) = match self.form.to_profile_with_secret_changes() {
             Ok(values) => values,
             Err(errors) => {
                 self.errors = errors;
@@ -1008,25 +1721,10 @@ impl ConnectionDialogView {
         };
 
         let providers = self.providers.clone();
-        // A secret typed into the form has not been saved yet, so overlay it on the persisted
-        // secret backend for this test only. A pending clear hides the stored secret instead of
-        // falling back to it.
-        let secrets: Arc<dyn SecretStore> = match (
-            secret,
-            profile.auth.secret_key().cloned(),
-            clear_stored_secret,
-        ) {
-            (Some(secret), Some(key), _) => Arc::new(OverlaySecretStore::with_secret(
-                self.secrets.clone(),
-                key,
-                secret,
-            )),
-            (None, Some(key), true) => Arc::new(OverlaySecretStore::without_secret(
-                self.secrets.clone(),
-                key,
-            )),
-            _ => self.secrets.clone(),
-        };
+        // A secret typed into the form has not been saved yet, so overlay both the primary secret
+        // and any unsaved SSH password/passphrase on the persisted backend for this test only.
+        // Pending clears hide those entries instead of falling back to them.
+        let secrets = test_secret_store(self.secrets.clone(), &profile, &changes);
         let task = runtime::spawn_io(cx, async move {
             let provider = providers.connect(&profile, secrets).await?;
             let result = provider.test_connection().await;
@@ -1040,14 +1738,47 @@ impl ConnectionDialogView {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
+                if this.test_generation != generation {
+                    return;
+                }
                 this.test_state = match result {
                     Ok(()) => TestState::Passed("Connection test succeeded.".to_string()),
+                    Err(CoreError::SshHostKeyUnknown(host_key)) => {
+                        TestState::HostKeyUnknown(host_key)
+                    }
                     Err(err) => TestState::Failed(format!("Connection test failed: {err}")),
                 };
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Trusts the exact host key shown in the prompt, then reruns the connection test.
+    fn trust_host_key_and_retry(
+        &mut self,
+        host_key: SshHostKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match crate::state::AppServices::global(cx)
+            .ssh_host_keys
+            .trust(&host_key)
+        {
+            Ok(()) => self.test_connection(window, cx),
+            Err(err) => {
+                self.test_state = TestState::Failed(format!("Could not trust SSH host key: {err}"));
+                cx.notify();
+            }
+        }
+    }
+
+    /// Dismisses the unknown-host-key prompt without trusting the key.
+    fn dismiss_host_key_prompt(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.test_state, TestState::HostKeyUnknown(_)) {
+            self.test_state = TestState::Idle;
+            cx.notify();
+        }
     }
 
     fn color_picker(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1215,6 +1946,33 @@ fn section_card(title: &'static str, children: Vec<AnyElement>, cx: &App) -> imp
         .children(children)
 }
 
+/// One label/value row of the SSH host key details shown before trusting a key.
+fn host_key_detail_row(label: &'static str, value: String, theme: &Theme) -> impl IntoElement {
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .items_start()
+        .gap_2()
+        .child(
+            div()
+                .w(px(128.))
+                .flex_none()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(label),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .whitespace_normal()
+                .font_family(theme.mono_font_family.clone())
+                .text_xs()
+                .text_color(theme.foreground)
+                .child(value),
+        )
+}
+
 /// Compact status pill shown next to `Test Connection` in the dialog footer.
 fn test_status_pill(state: &TestState, cx: &App) -> Option<AnyElement> {
     let theme = cx.theme();
@@ -1255,7 +2013,7 @@ fn test_status_pill(state: &TestState, cx: &App) -> Option<AnyElement> {
                 .child(div().min_w_0().truncate().child(message.clone()))
                 .into_any_element(),
         ),
-        TestState::Failed(_) => None,
+        TestState::Failed(_) | TestState::HostKeyUnknown(_) => None,
     }
 }
 
@@ -1342,6 +2100,177 @@ impl Render for ConnectionDialogView {
             );
         }
 
+        let mut ssh_auth_row = h_flex().flex_wrap().items_center().gap_2();
+        for auth in SshAuthKind::ALL {
+            ssh_auth_row = ssh_auth_row.child(
+                Button::new(format!(
+                    "ssh-auth-{}",
+                    auth.label().to_lowercase().replace(' ', "-")
+                ))
+                .label(auth.label())
+                .small()
+                .rounded(px(12.))
+                .when(self.form.ssh_auth_kind == auth, |this| this.primary())
+                .when(self.form.ssh_auth_kind != auth, |this| this.outline())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_ssh_auth_kind(auth, cx);
+                })),
+            );
+        }
+
+        let ssh_fields: AnyElement = match self.form.ssh_auth_kind {
+            SshAuthKind::Password => v_flex()
+                .gap_1()
+                .w_full()
+                .min_w_0()
+                .child(labeled(
+                    "SSH Password",
+                    Input::new(&self.inputs.ssh_password).w_full().mask_toggle(),
+                    self.error_for(FormField::SshSecret),
+                    cx,
+                ))
+                .when(self.form.has_stored_ssh_password(), |this| {
+                    this.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("Leave empty to keep the stored SSH password."),
+                    )
+                })
+                .into_any_element(),
+            SshAuthKind::PrivateKey => {
+                let mut fields = v_flex()
+                    .gap_2()
+                    .w_full()
+                    .min_w_0()
+                    .child(labeled(
+                        "Private Key Path",
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .w_full()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.inputs.ssh_key_path).w_full()),
+                            )
+                            .child(
+                                Button::new("ssh-key-browse")
+                                    .outline()
+                                    .label("Browse…")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.browse_ssh_key(window, cx);
+                                    })),
+                            ),
+                        self.error_for(FormField::SshKeyPath),
+                        cx,
+                    ))
+                    .child(labeled(
+                        "Passphrase (optional)",
+                        Input::new(&self.inputs.ssh_passphrase)
+                            .w_full()
+                            .mask_toggle(),
+                        None,
+                        cx,
+                    ));
+                if self.form.has_stored_ssh_passphrase() {
+                    fields = fields.child(
+                        v_flex()
+                            .gap_1()
+                            .w_full()
+                            .min_w_0()
+                            .child(
+                                Checkbox::new("ssh-clear-stored-passphrase")
+                                    .checked(self.form.clear_stored_ssh_passphrase)
+                                    .label("Clear stored passphrase")
+                                    .on_change(cx.listener(|this, checked, _, cx| {
+                                        this.form.clear_stored_ssh_passphrase = *checked;
+                                        this.invalidate_test_state(cx);
+                                        this.clear_field_error(FormField::Profile, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .pl(px(24.))
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(
+                                        "Save without a passphrase and remove the stored passphrase.",
+                                    ),
+                            ),
+                    );
+                }
+                fields.into_any_element()
+            }
+            SshAuthKind::Agent => div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(
+                    "Uses the SSH agent from SSH_AUTH_SOCK on Unix, or the OpenSSH agent or \
+                     Pageant on Windows.",
+                )
+                .into_any_element(),
+        };
+
+        let ssh_card: Option<AnyElement> = if kind.supports_ssh_tunnel() {
+            let mut children = vec![
+                Checkbox::new("connection-ssh-enabled")
+                    .checked(self.form.ssh_enabled)
+                    .label("Use SSH tunnel")
+                    .on_change(cx.listener(|this, checked, _, cx| {
+                        this.select_ssh_enabled(*checked, cx);
+                    }))
+                    .into_any_element(),
+            ];
+            if self.form.ssh_enabled {
+                children.push(
+                    h_flex()
+                        .gap_3()
+                        .items_start()
+                        .w_full()
+                        .min_w_0()
+                        .child(div().flex_1().min_w_0().child(labeled(
+                            "SSH Host",
+                            Input::new(&self.inputs.ssh_host).w_full(),
+                            self.error_for(FormField::SshHost),
+                            cx,
+                        )))
+                        .child(div().w(px(120.)).flex_shrink_0().child(labeled(
+                            "SSH Port",
+                            Input::new(&self.inputs.ssh_port).w_full(),
+                            self.error_for(FormField::SshPort),
+                            cx,
+                        )))
+                        .into_any_element(),
+                );
+                children.push(
+                    labeled(
+                        "SSH Username",
+                        Input::new(&self.inputs.ssh_username).w_full(),
+                        self.error_for(FormField::SshUsername),
+                        cx,
+                    )
+                    .into_any_element(),
+                );
+                children.push(
+                    v_flex()
+                        .gap_2()
+                        .w_full()
+                        .min_w_0()
+                        .child(section_label("SSH Authentication", cx))
+                        .child(ssh_auth_row)
+                        .child(ssh_fields)
+                        .into_any_element(),
+                );
+            }
+            Some(section_card("SSH TUNNEL", children, cx).into_any_element())
+        } else {
+            None
+        };
+
         let context_suggestions = h_flex()
             .flex_wrap()
             .gap_1()
@@ -1412,6 +2341,7 @@ impl Render for ConnectionDialogView {
                                     .label("Clear stored password")
                                     .on_change(cx.listener(|this, checked, _, cx| {
                                         this.form.clear_stored_secret = *checked;
+                                        this.invalidate_test_state(cx);
                                         this.clear_field_error(FormField::Secret, cx);
                                         cx.notify();
                                     })),
@@ -1534,6 +2464,21 @@ impl Render for ConnectionDialogView {
                 })
                 .into_any_element(),
         ];
+
+        if kind.supports_ssh_tunnel() && self.form.ssh_enabled {
+            server_children.push(
+                div()
+                    .id("connection-ssh-host-hint")
+                    .debug_selector(|| "connection-ssh-host-hint".to_string())
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("Resolved from the SSH server; localhost means the SSH server itself.")
+                    .into_any_element(),
+            );
+        }
 
         match kind {
             ServiceKind::Kubernetes => server_children.push(
@@ -1759,6 +2704,7 @@ impl Render for ConnectionDialogView {
             })
             .child(general_card)
             .child(server_card)
+            .when_some(ssh_card, |this, card| this.child(card))
             .child(auth_card)
     }
 }
@@ -1829,135 +2775,265 @@ fn open_connection_dialog_inner(
     let view = cx.new(|cx| ConnectionDialogView::new(profile, initial_kind, profiles, window, cx));
     let dialog_view = view.clone();
 
-    let dialog_id =
-        window.open_dialog(cx, move |dialog, _window, cx| {
-            let save_view = dialog_view.clone();
-            let test_view = dialog_view.clone();
-            let (saving, supports_test, kind_label, test_state) = {
-                let state = save_view.read(cx);
-                (
-                    state.saving,
-                    state.providers.supports(state.form.kind),
-                    state.form.kind.label(),
-                    state.test_state.clone(),
-                )
-            };
-            let testing = matches!(test_state, TestState::Testing);
-            let theme = cx.theme().clone();
+    let dialog_id = window.open_dialog(cx, move |dialog, _window, cx| {
+        let save_view = dialog_view.clone();
+        let test_view = dialog_view.clone();
+        let trust_view = dialog_view.clone();
+        let dismiss_view = dialog_view.clone();
+        let (saving, supports_test, kind_label, test_state) = {
+            let state = save_view.read(cx);
+            (
+                state.saving,
+                state.providers.supports(state.form.kind),
+                state.form.kind.label(),
+                state.test_state.clone(),
+            )
+        };
+        let testing = matches!(test_state, TestState::Testing);
+        let theme = cx.theme().clone();
 
-            let mut left = h_flex().flex_1().min_w_0().items_center().gap_2().child(
-                Button::new("connection-test")
-                    .small()
-                    .label("Test Connection")
-                    .loading(testing)
-                    .disabled(!supports_test)
-                    .tooltip(if supports_test {
-                        "Verify the connection with the selected provider"
-                    } else {
-                        "No provider is registered for this service kind yet"
-                    })
-                    .on_click(move |_, window, cx| {
-                        test_view.update(cx, |this, cx| this.test_connection(window, cx));
-                    }),
+        let mut left = h_flex().flex_1().min_w_0().items_center().gap_2().child(
+            Button::new("connection-test")
+                .small()
+                .label("Test Connection")
+                .loading(testing)
+                .disabled(!supports_test)
+                .tooltip(if supports_test {
+                    "Verify the connection with the selected provider"
+                } else {
+                    "No provider is registered for this service kind yet"
+                })
+                .on_click(move |_, window, cx| {
+                    test_view.update(cx, |this, cx| this.test_connection(window, cx));
+                }),
+        );
+        if !supports_test {
+            left = left.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("{kind_label} provider arrives in a later phase.")),
             );
-            if !supports_test {
-                left = left.child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(format!("{kind_label} provider arrives in a later phase.")),
-                );
-            } else if let Some(pill) = test_status_pill(&test_state, cx) {
-                left = left.child(pill);
-            }
+        } else if let Some(pill) = test_status_pill(&test_state, cx) {
+            left = left.child(pill);
+        }
 
-            let right =
-                h_flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_2()
-                    .child(div().w(px(84.)).h(px(32.)).flex_none().child(
-                        DialogClose::new().trigger(|button| button.label("Cancel").w_full()),
-                    ))
-                    .child(
-                        Button::new("connection-save")
-                            .primary()
-                            .label("Save")
-                            .loading(saving)
-                            .disabled(saving)
-                            .on_click(move |_, window, cx| {
-                                save_view.update(cx, |this, cx| this.save(window, cx));
-                            }),
-                    );
-
-            let test_error = match &test_state {
-                TestState::Failed(message) => Some(message.clone()),
-                _ => None,
-            };
-
-            let footer_row = h_flex()
-                .w_full()
-                .min_w_0()
-                .justify_between()
+        let right =
+            h_flex()
+                .flex_none()
                 .items_center()
                 .gap_2()
-                .child(left)
-                .child(right);
-
-            dialog
-                .title(dialog_heading(kind, is_edit, cx))
-                .w(px(580.))
-                .child(dialog_view.clone())
-                .footer(
-                    v_flex()
-                        .w_full()
-                        .min_w_0()
-                        .gap_2()
-                        .when_some(test_error, |this, message| {
-                            this.child(
-                                h_flex()
-                                    .w_full()
-                                    .min_w_0()
-                                    .items_start()
-                                    .gap_2()
-                                    .px(px(10.))
-                                    .py(px(8.))
-                                    .rounded(px(8.))
-                                    .bg(theme.danger.opacity(0.1))
-                                    .border_1()
-                                    .border_color(theme.danger.opacity(0.35))
-                                    .text_xs()
-                                    .text_color(theme.danger)
-                                    .child(
-                                        div().pt(px(1.)).flex_none().child(
-                                            Icon::from(Lucide::TriangleAlert)
-                                                .xsmall()
-                                                .text_color(theme.danger),
-                                        ),
-                                    )
-                                    .child(div().flex_1().min_w_0().child(message)),
-                            )
-                        })
-                        .child(footer_row),
+                .child(
+                    div().w(px(84.)).h(px(32.)).flex_none().child(
+                        DialogClose::new().trigger(|button| button.label("Cancel").w_full()),
+                    ),
                 )
-        });
+                .child(
+                    Button::new("connection-save")
+                        .primary()
+                        .label("Save")
+                        .loading(saving)
+                        .disabled(saving)
+                        .on_click(move |_, window, cx| {
+                            save_view.update(cx, |this, cx| this.save(window, cx));
+                        }),
+                );
+
+        let test_error = match &test_state {
+            TestState::Failed(message) => Some(message.clone()),
+            _ => None,
+        };
+        let host_key_unknown = match &test_state {
+            TestState::HostKeyUnknown(host_key) => Some((**host_key).clone()),
+            _ => None,
+        };
+
+        let footer_row = h_flex()
+            .w_full()
+            .min_w_0()
+            .justify_between()
+            .items_center()
+            .gap_2()
+            .child(left)
+            .child(right);
+
+        dialog
+            .title(dialog_heading(kind, is_edit, cx))
+            .w(px(580.))
+            .child(dialog_view.clone())
+            .footer(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .when_some(host_key_unknown, |this, host_key| {
+                        let trust_key = host_key.clone();
+                        this.child(
+                            v_flex()
+                                .id("connection-host-key-prompt")
+                                .debug_selector(|| "connection-host-key-prompt".to_string())
+                                .w_full()
+                                .min_w_0()
+                                .gap_2()
+                                .p_3()
+                                .rounded(px(8.))
+                                .bg(theme.warning.opacity(0.1))
+                                .border_1()
+                                .border_color(theme.warning.opacity(0.45))
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            Icon::from(Lucide::TriangleAlert)
+                                                .small()
+                                                .text_color(theme.warning),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(theme.warning)
+                                                .child("SSH host key is not trusted"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .whitespace_normal()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(
+                                            "Verify the fingerprint with your server \
+                                                 administrator before trusting this host.",
+                                        ),
+                                )
+                                .child(host_key_detail_row(
+                                    "Bastion",
+                                    format!("{}:{}", host_key.host, host_key.port),
+                                    &theme,
+                                ))
+                                .child(host_key_detail_row(
+                                    "Algorithm",
+                                    host_key.algorithm.clone(),
+                                    &theme,
+                                ))
+                                .child(host_key_detail_row(
+                                    "SHA-256 fingerprint",
+                                    host_key.fingerprint_sha256.clone(),
+                                    &theme,
+                                ))
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .justify_end()
+                                        .gap_2()
+                                        .child(
+                                            Button::new("connection-host-key-cancel")
+                                                .debug_selector(|| {
+                                                    "connection-host-key-cancel".to_string()
+                                                })
+                                                .outline()
+                                                .label("Cancel")
+                                                .on_click({
+                                                    let dismiss_view = dismiss_view.clone();
+                                                    move |_, _, cx| {
+                                                        dismiss_view.update(cx, |this, cx| {
+                                                            this.dismiss_host_key_prompt(cx);
+                                                        });
+                                                    }
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("connection-host-key-trust")
+                                                .debug_selector(|| {
+                                                    "connection-host-key-trust".to_string()
+                                                })
+                                                .danger()
+                                                .label("Trust & Retry")
+                                                .on_click({
+                                                    let trust_view = trust_view.clone();
+                                                    let key = trust_key.clone();
+                                                    move |_, window, cx| {
+                                                        trust_view.update(cx, |this, cx| {
+                                                            this.trust_host_key_and_retry(
+                                                                key.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }
+                                                }),
+                                        ),
+                                ),
+                        )
+                    })
+                    .when_some(test_error, |this, message| {
+                        this.child(
+                            h_flex()
+                                .id("connection-test-error")
+                                .debug_selector(|| "connection-test-error".to_string())
+                                .w_full()
+                                .min_w_0()
+                                .items_start()
+                                .gap_2()
+                                .px(px(10.))
+                                .py(px(8.))
+                                .rounded(px(8.))
+                                .bg(theme.danger.opacity(0.1))
+                                .border_1()
+                                .border_color(theme.danger.opacity(0.35))
+                                .text_xs()
+                                .text_color(theme.danger)
+                                .child(
+                                    div().pt(px(1.)).flex_none().child(
+                                        Icon::from(Lucide::TriangleAlert)
+                                            .xsmall()
+                                            .text_color(theme.danger),
+                                    ),
+                                )
+                                .child(div().flex_1().min_w_0().whitespace_normal().child(message)),
+                        )
+                    })
+                    .child(footer_row),
+            )
+    });
 
     view.update(cx, |this, _| this.dialog_id = Some(dialog_id));
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
-    use super::{ConnectionFormData, FormField, StoredSecretState};
+    use async_trait::async_trait;
+    use gpui_kit::component::Root;
+    use gpui_kit::component::input::{InputEvent, InputState};
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext, px, size};
     use kestrel_core::{
-        AuthKind, AuthMethod, ConnectionColor, ConnectionProfile, Environment,
-        InMemoryProfileStore, InMemorySecretStore, ProfileSecretChanges, ProfileService,
-        SecretChange, SecretKey, SecretStore, ServiceKind, SshAuth, SshTunnel, TlsMode,
+        AuthKind, AuthMethod, ConnectionColor, ConnectionProfile, ConnectionProvider, CoreError,
+        CoreResult, Environment, InMemoryProfileStore, InMemorySecretStore, ProfileSecretChanges,
+        ProfileService, ProviderFactory, ProviderRegistry, SecretChange, SecretKey, SecretStore,
+        ServiceKind, SshAuth, SshHostKey, SshTunnel, TlsMode,
     };
+    use tokio::sync::Semaphore;
     use uuid::Uuid;
+
+    use super::{
+        ConnectionDialogView, ConnectionFormData, ConnectionInputs, FormField, SshAuthKind,
+        StoredSecretState, TestState, test_secret_store,
+    };
+    use crate::runtime::TokioRuntime;
+    use crate::state::{AppServices, ProfilesModel};
+    use crate::test_support::TestAiAssistant;
 
     fn valid_form() -> ConnectionFormData {
         let mut form = ConnectionFormData::new();
@@ -1968,7 +3044,7 @@ mod tests {
         form
     }
 
-    fn edit_form() -> ConnectionFormData {
+    fn edit_profile() -> ConnectionProfile {
         let mut profile = ConnectionProfile::new(
             "primary",
             ServiceKind::Postgres,
@@ -1983,7 +3059,11 @@ mod tests {
             username: "app".to_string(),
             secret_key: SecretKey::for_profile(profile.id),
         };
-        ConnectionFormData::from_profile(&profile)
+        profile
+    }
+
+    fn edit_form() -> ConnectionFormData {
+        ConnectionFormData::from_profile(&edit_profile())
     }
 
     #[test]
@@ -2790,6 +3870,740 @@ mod tests {
                 "{}",
                 error.message
             );
+        }
+    }
+
+    fn valid_ssh_form(kind: ServiceKind) -> ConnectionFormData {
+        let mut form = ConnectionFormData::for_kind(kind);
+        form.name = "tunneled".to_string();
+        form.host = "db.internal".to_string();
+        form.username = "app".to_string();
+        form.secret = "db-password".to_string();
+        form.ssh_enabled = true;
+        form.ssh_host = "bastion.internal".to_string();
+        form.ssh_port = "2222".to_string();
+        form.ssh_username = "ops".to_string();
+        form.ssh_auth_kind = SshAuthKind::Password;
+        form.ssh_password = "ssh-password".to_string();
+        form
+    }
+
+    fn has_field_error(form: &ConnectionFormData, field: FormField, needle: &str) -> bool {
+        form.to_profile()
+            .unwrap_err()
+            .iter()
+            .any(|error| error.field == field && error.message.contains(needle))
+    }
+
+    #[test]
+    fn ssh_form_validation_covers_auth_methods_and_host_edge_cases() {
+        let form = valid_ssh_form(ServiceKind::Postgres);
+        let (profile, changes) = form
+            .to_profile_with_secret_changes()
+            .expect("valid password tunnel");
+        let ssh = profile.ssh.expect("tunnel configured");
+        assert_eq!(ssh.host, "bastion.internal");
+        assert_eq!(ssh.port, 2222);
+        assert_eq!(ssh.username, "ops");
+        match ssh.auth {
+            SshAuth::Password { secret_key } => {
+                assert_eq!(secret_key, SecretKey::for_ssh_password(form.id));
+            }
+            other => panic!("expected password auth, got {other:?}"),
+        }
+        assert_eq!(changes.ssh, SecretChange::Set("ssh-password".to_string()));
+
+        let mut missing_host = valid_ssh_form(ServiceKind::Postgres);
+        missing_host.ssh_host = "   ".to_string();
+        assert!(has_field_error(
+            &missing_host,
+            FormField::SshHost,
+            "SSH host"
+        ));
+
+        let mut missing_username = valid_ssh_form(ServiceKind::Postgres);
+        missing_username.ssh_username = String::new();
+        assert!(has_field_error(
+            &missing_username,
+            FormField::SshUsername,
+            "SSH username"
+        ));
+
+        for port in ["0", "65536", "not-a-port", ""] {
+            let mut invalid_port = valid_ssh_form(ServiceKind::Postgres);
+            invalid_port.ssh_port = port.to_string();
+            assert!(
+                has_field_error(&invalid_port, FormField::SshPort, "SSH port"),
+                "port {port:?} must be rejected"
+            );
+        }
+
+        let mut missing_password = valid_ssh_form(ServiceKind::MySql);
+        missing_password.ssh_password.clear();
+        assert!(has_field_error(
+            &missing_password,
+            FormField::SshSecret,
+            "SSH password"
+        ));
+        missing_password.ssh_password_state = StoredSecretState::Present;
+        missing_password.existing_ssh_password_key =
+            Some(SecretKey::for_ssh_password(missing_password.id));
+        assert!(
+            missing_password.to_profile().is_ok(),
+            "stored SSH password satisfies validation"
+        );
+        missing_password.ssh_password_state = StoredSecretState::Absent;
+        assert!(has_field_error(
+            &missing_password,
+            FormField::SshSecret,
+            "SSH password"
+        ));
+
+        let mut private_key = valid_ssh_form(ServiceKind::Redis);
+        private_key.username.clear();
+        private_key.secret.clear();
+        private_key.ssh_auth_kind = SshAuthKind::PrivateKey;
+        private_key.ssh_key_path = "  ".to_string();
+        assert!(has_field_error(
+            &private_key,
+            FormField::SshKeyPath,
+            "private key path"
+        ));
+        private_key.ssh_key_path = "~/.ssh/id_ed25519".to_string();
+        private_key.ssh_passphrase = "key-passphrase".to_string();
+        let (profile, changes) = private_key
+            .to_profile_with_secret_changes()
+            .expect("valid private key tunnel");
+        match profile.ssh.as_ref().expect("tunnel").auth.clone() {
+            SshAuth::PrivateKey {
+                path,
+                passphrase_secret_key,
+            } => {
+                assert_eq!(path, "~/.ssh/id_ed25519");
+                assert_eq!(
+                    passphrase_secret_key,
+                    Some(SecretKey::for_ssh_passphrase(private_key.id))
+                );
+            }
+            other => panic!("expected private key auth, got {other:?}"),
+        }
+        assert_eq!(changes.ssh, SecretChange::Set("key-passphrase".to_string()));
+
+        let mut agent = valid_ssh_form(ServiceKind::Postgres);
+        agent.ssh_auth_kind = SshAuthKind::Agent;
+        agent.ssh_password.clear();
+        agent.ssh_key_path.clear();
+        let (profile, changes) = agent
+            .to_profile_with_secret_changes()
+            .expect("valid agent tunnel");
+        assert_eq!(profile.ssh.expect("tunnel").auth, SshAuth::Agent);
+        assert_eq!(changes.ssh, SecretChange::Keep);
+
+        let mut unix_socket = valid_ssh_form(ServiceKind::Postgres);
+        unix_socket.host = "/var/run/postgresql".to_string();
+        assert!(has_field_error(
+            &unix_socket,
+            FormField::Host,
+            "Unix socket"
+        ));
+
+        let mut mssql = valid_ssh_form(ServiceKind::Mssql);
+        mssql.host = r"sql.internal\SQLEXPRESS".to_string();
+        mssql.port = "1433".to_string();
+        assert!(mssql.to_profile().is_err(), "instance on 1433 must fail");
+        mssql.port.clear();
+        assert!(
+            mssql.to_profile().is_err(),
+            "instance with an empty port must fail"
+        );
+        mssql.port = "1434".to_string();
+        let (profile, _) = mssql.to_profile().expect("explicit non-1433 port");
+        assert!(profile.ssh.is_some());
+    }
+
+    #[test]
+    fn editing_ssh_password_keeps_replaces_and_disables_with_cleanup() {
+        let store = Arc::new(InMemoryProfileStore::new());
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let service = ProfileService::new(store, secrets.clone());
+
+        let mut profile = ConnectionProfile::new(
+            "primary",
+            ServiceKind::Postgres,
+            Environment::Dev,
+            "db.internal",
+            AuthMethod::Credentials {
+                username: "app".to_string(),
+                secret_key: SecretKey::for_profile(Uuid::nil()),
+            },
+        );
+        let primary_key = SecretKey::for_profile(profile.id);
+        let ssh_key = SecretKey::for_ssh_password(profile.id);
+        profile.auth = AuthMethod::Credentials {
+            username: "app".to_string(),
+            secret_key: primary_key.clone(),
+        };
+        profile.ssh = Some(SshTunnel {
+            host: "bastion.internal".to_string(),
+            port: 22,
+            username: "ops".to_string(),
+            auth: SshAuth::Password {
+                secret_key: ssh_key.clone(),
+            },
+        });
+        service
+            .save_with_secrets(
+                profile.clone(),
+                ProfileSecretChanges {
+                    primary: SecretChange::Set("db-secret".to_string()),
+                    ssh: SecretChange::Set("ssh-secret".to_string()),
+                },
+            )
+            .expect("initial save");
+
+        let mut form = ConnectionFormData::from_profile(&profile);
+        assert!(form.ssh_enabled);
+        assert_eq!(form.existing_ssh_password_key, Some(ssh_key.clone()));
+        assert_eq!(form.ssh_password_placeholder(), "•••• (unchanged)");
+        form.name = "primary-edited".to_string();
+        let (edited, changes) = form
+            .to_profile_with_secret_changes()
+            .expect("keep stored ssh password");
+        assert_eq!(changes.primary, SecretChange::Keep);
+        assert_eq!(changes.ssh, SecretChange::Keep);
+        let saved = service
+            .save_with_secrets(edited, changes)
+            .expect("save keeping ssh password");
+        assert_eq!(saved.name, "primary-edited");
+        assert_eq!(
+            secrets.get(&ssh_key).unwrap().as_deref(),
+            Some("ssh-secret")
+        );
+
+        form.set_ssh_password("rotated-ssh");
+        let (edited, changes) = form
+            .to_profile_with_secret_changes()
+            .expect("replace ssh password");
+        assert_eq!(changes.ssh, SecretChange::Set("rotated-ssh".to_string()));
+        service
+            .save_with_secrets(edited, changes)
+            .expect("save replaced ssh password");
+        assert_eq!(
+            secrets.get(&ssh_key).unwrap().as_deref(),
+            Some("rotated-ssh")
+        );
+        assert_eq!(
+            secrets.get(&primary_key).unwrap().as_deref(),
+            Some("db-secret")
+        );
+
+        form.ssh_enabled = false;
+        let (edited, changes) = form.to_profile_with_secret_changes().expect("disable ssh");
+        assert!(edited.ssh.is_none());
+        assert_eq!(changes.ssh, SecretChange::Clear);
+        service
+            .save_with_secrets(edited, changes)
+            .expect("save disabled ssh");
+        assert_eq!(
+            secrets.get(&ssh_key).unwrap(),
+            None,
+            "disabling SSH removes the stored SSH password"
+        );
+        assert_eq!(
+            secrets.get(&primary_key).unwrap().as_deref(),
+            Some("db-secret")
+        );
+    }
+
+    #[test]
+    fn editing_ssh_passphrase_keeps_replaces_clears_and_switches_with_cleanup() {
+        let store = Arc::new(InMemoryProfileStore::new());
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let service = ProfileService::new(store, secrets.clone());
+
+        let mut profile = ConnectionProfile::new(
+            "primary",
+            ServiceKind::MySql,
+            Environment::Dev,
+            "db.internal",
+            AuthMethod::Credentials {
+                username: "app".to_string(),
+                secret_key: SecretKey::for_profile(Uuid::nil()),
+            },
+        );
+        let primary_key = SecretKey::for_profile(profile.id);
+        let passphrase_key = SecretKey::for_ssh_passphrase(profile.id);
+        profile.auth = AuthMethod::Credentials {
+            username: "app".to_string(),
+            secret_key: primary_key.clone(),
+        };
+        profile.ssh = Some(SshTunnel {
+            host: "bastion.internal".to_string(),
+            port: 22,
+            username: "ops".to_string(),
+            auth: SshAuth::PrivateKey {
+                path: "~/.ssh/id_ed25519".to_string(),
+                passphrase_secret_key: Some(passphrase_key.clone()),
+            },
+        });
+        service
+            .save_with_secrets(
+                profile.clone(),
+                ProfileSecretChanges {
+                    primary: SecretChange::Set("db-secret".to_string()),
+                    ssh: SecretChange::Set("key-passphrase".to_string()),
+                },
+            )
+            .expect("initial save");
+
+        let mut form = ConnectionFormData::from_profile(&profile);
+        assert!(form.has_stored_ssh_passphrase());
+        assert_eq!(form.ssh_passphrase_placeholder(), "•••• (unchanged)");
+        let (edited, changes) = form
+            .to_profile_with_secret_changes()
+            .expect("keep stored passphrase");
+        assert_eq!(changes.ssh, SecretChange::Keep);
+        service
+            .save_with_secrets(edited, changes)
+            .expect("save keeping passphrase");
+        assert_eq!(
+            secrets.get(&passphrase_key).unwrap().as_deref(),
+            Some("key-passphrase")
+        );
+
+        form.clear_stored_ssh_passphrase = true;
+        assert!(form.clears_stored_ssh_passphrase());
+        form.set_ssh_passphrase("new-passphrase");
+        assert!(
+            !form.clear_stored_ssh_passphrase,
+            "typing a new passphrase unchecks clear"
+        );
+        assert_eq!(
+            form.to_profile_with_secret_changes().unwrap().1.ssh,
+            SecretChange::Set("new-passphrase".to_string())
+        );
+        let (edited, changes) = form
+            .to_profile_with_secret_changes()
+            .expect("replace stored passphrase");
+        service
+            .save_with_secrets(edited, changes)
+            .expect("save replaced passphrase");
+        assert_eq!(
+            secrets.get(&passphrase_key).unwrap().as_deref(),
+            Some("new-passphrase")
+        );
+
+        let mut clear_form = ConnectionFormData::from_profile(&profile);
+        clear_form.ssh_passphrase_state = StoredSecretState::Present;
+        clear_form.clear_stored_ssh_passphrase = true;
+        assert!(clear_form.clears_stored_ssh_passphrase());
+        let (edited, changes) = clear_form
+            .to_profile_with_secret_changes()
+            .expect("clear stored passphrase");
+        assert_eq!(changes.ssh, SecretChange::Clear);
+        match edited.ssh.as_ref().expect("tunnel").auth.clone() {
+            SshAuth::PrivateKey {
+                passphrase_secret_key,
+                ..
+            } => assert_eq!(passphrase_secret_key, None),
+            other => panic!("expected private key auth, got {other:?}"),
+        }
+        service
+            .save_with_secrets(edited, changes)
+            .expect("save cleared passphrase");
+        assert_eq!(secrets.get(&passphrase_key).unwrap(), None);
+
+        let mut switch_profile = profile.clone();
+        switch_profile.ssh = Some(SshTunnel {
+            host: "bastion.internal".to_string(),
+            port: 22,
+            username: "ops".to_string(),
+            auth: SshAuth::PrivateKey {
+                path: "~/.ssh/id_ed25519".to_string(),
+                passphrase_secret_key: Some(passphrase_key.clone()),
+            },
+        });
+        service
+            .save_with_secrets(
+                switch_profile.clone(),
+                ProfileSecretChanges {
+                    primary: SecretChange::Keep,
+                    ssh: SecretChange::Set("switch-passphrase".to_string()),
+                },
+            )
+            .expect("seed passphrase for switch");
+        let mut switch_form = ConnectionFormData::from_profile(&switch_profile);
+        switch_form.set_ssh_auth_kind(SshAuthKind::Agent);
+        let (edited, changes) = switch_form
+            .to_profile_with_secret_changes()
+            .expect("switch to agent");
+        assert_eq!(edited.ssh.as_ref().expect("tunnel").auth, SshAuth::Agent);
+        assert_eq!(changes.ssh, SecretChange::Clear);
+        service
+            .save_with_secrets(edited, changes)
+            .expect("save switch to agent");
+        assert_eq!(
+            secrets.get(&passphrase_key).unwrap(),
+            None,
+            "switching auth method removes the orphaned passphrase"
+        );
+        assert_eq!(
+            secrets.get(&primary_key).unwrap().as_deref(),
+            Some("db-secret")
+        );
+    }
+
+    #[test]
+    fn test_secret_store_overlays_primary_ssh_secret_and_hidden_entries() {
+        let base = Arc::new(InMemorySecretStore::new());
+        base.set(&SecretKey::for_profile(Uuid::nil()), "stored-primary")
+            .unwrap();
+        let profile_id = Uuid::new_v4();
+        let primary_key = SecretKey::for_profile(profile_id);
+        let ssh_key = SecretKey::for_ssh_password(profile_id);
+        base.set(&primary_key, "stored-primary").unwrap();
+        base.set(&ssh_key, "stored-ssh").unwrap();
+        let profile = ConnectionProfile {
+            id: profile_id,
+            name: "tunneled".to_string(),
+            kind: ServiceKind::Postgres,
+            environment: Environment::Dev,
+            read_only: false,
+            host: "db.internal".to_string(),
+            port: Some(5432),
+            database: None,
+            auth_source: None,
+            visible_databases: None,
+            auth: AuthMethod::Credentials {
+                username: "app".to_string(),
+                secret_key: primary_key.clone(),
+            },
+            tls: TlsMode::Prefer,
+            tags: Vec::new(),
+            color: None,
+            ssh: Some(SshTunnel {
+                host: "bastion.internal".to_string(),
+                port: 22,
+                username: "ops".to_string(),
+                auth: SshAuth::Password {
+                    secret_key: ssh_key.clone(),
+                },
+            }),
+            dial_addr: None,
+        };
+
+        let overlay = test_secret_store(
+            base.clone(),
+            &profile,
+            &ProfileSecretChanges {
+                primary: SecretChange::Clear,
+                ssh: SecretChange::Set("typed-ssh".to_string()),
+            },
+        );
+        assert_eq!(overlay.get(&primary_key).unwrap(), None);
+        assert_eq!(overlay.get(&ssh_key).unwrap().as_deref(), Some("typed-ssh"));
+        assert_eq!(
+            base.get(&ssh_key).unwrap().as_deref(),
+            Some("stored-ssh"),
+            "the overlay must not mutate persisted secrets"
+        );
+    }
+
+    #[test]
+    fn debug_output_redacts_secret_material() {
+        let mut form = valid_ssh_form(ServiceKind::Postgres);
+        form.secret = "db-plaintext-secret".to_string();
+        form.ssh_password = "ssh-plaintext-password".to_string();
+        form.ssh_passphrase = "plaintext-passphrase".to_string();
+
+        let debug = format!("{form:?}");
+        for secret in [
+            "db-plaintext-secret",
+            "ssh-plaintext-password",
+            "plaintext-passphrase",
+        ] {
+            assert!(!debug.contains(secret), "debug leaked {secret}: {debug}");
+        }
+        assert!(debug.contains(r#"secret: "[REDACTED]""#), "{debug}");
+        assert!(debug.contains(r#"ssh_password: "[REDACTED]""#), "{debug}");
+        assert!(debug.contains(r#"ssh_passphrase: "[REDACTED]""#), "{debug}");
+
+        let empty = ConnectionFormData::new();
+        let debug = format!("{empty:?}");
+        assert!(debug.contains(r#"secret: """#), "{debug}");
+        assert!(debug.contains(r#"ssh_password: """#), "{debug}");
+        assert!(debug.contains(r#"ssh_passphrase: """#), "{debug}");
+    }
+
+    fn install_dialog_services(cx: &mut TestAppContext, factory: Option<Arc<dyn ProviderFactory>>) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+            let profiles = Arc::new(ProfileService::new(
+                Arc::new(InMemoryProfileStore::new()),
+                secrets.clone(),
+            ));
+            let providers = ProviderRegistry::new();
+            if let Some(factory) = factory {
+                providers.register(factory);
+            }
+            cx.set_global(TokioRuntime::new().expect("test I/O runtime"));
+            cx.set_global(AppServices {
+                profiles,
+                secrets,
+                providers: Arc::new(providers),
+                ai: Arc::new(TestAiAssistant::new()),
+                startup_warning: None,
+                ssh_host_keys: AppServices::noop_ssh_host_keys(),
+            });
+        });
+        cx.executor().allow_parking();
+    }
+
+    fn build_dialog_window(
+        cx: &mut TestAppContext,
+        profile: ConnectionProfile,
+        factory: Option<Arc<dyn ProviderFactory>>,
+    ) -> (Entity<ConnectionDialogView>, &mut VisualTestContext) {
+        install_dialog_services(cx, factory);
+        let captured: Rc<RefCell<Option<Entity<ConnectionDialogView>>>> =
+            Rc::new(RefCell::new(None));
+        let capture = captured.clone();
+        let (_, vcx) = cx.add_window_view(move |window, cx| {
+            let profiles = cx.new(|_| ProfilesModel::new(vec![profile.clone()], None));
+            let view = cx.new(|cx| {
+                ConnectionDialogView::new(Some(profile.clone()), None, profiles.clone(), window, cx)
+            });
+            *capture.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        vcx.simulate_resize(size(px(900.), px(1200.)));
+        let view = captured
+            .borrow_mut()
+            .take()
+            .expect("window builds the connection dialog view");
+        (view, vcx)
+    }
+
+    fn render_dialog(vcx: &mut VisualTestContext) {
+        vcx.run_until_parked();
+        for _ in 0..3 {
+            vcx.update(|window, cx| window.render_frame(cx));
+            vcx.run_until_parked();
+        }
+    }
+
+    fn settle(vcx: &mut VisualTestContext, mut ready: impl FnMut(&mut VisualTestContext) -> bool) {
+        for _ in 0..600 {
+            vcx.run_until_parked();
+            if ready(vcx) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        vcx.run_until_parked();
+        assert!(ready(vcx), "timed out waiting for the dialog condition");
+    }
+
+    fn emit_input_change(
+        view: &Entity<ConnectionDialogView>,
+        vcx: &mut VisualTestContext,
+        pick: fn(&ConnectionInputs) -> &Entity<InputState>,
+        value: &str,
+    ) {
+        let input = view.read_with(vcx, |view, _| pick(&view.inputs).clone());
+        vcx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.set_value(value, window, cx);
+                cx.emit(InputEvent::Change);
+            });
+        });
+        vcx.run_until_parked();
+    }
+
+    fn set_host_key_prompt(
+        view: &Entity<ConnectionDialogView>,
+        vcx: &mut VisualTestContext,
+        key: &SshHostKey,
+        generation: u64,
+    ) {
+        vcx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.test_generation = generation;
+                view.test_state = TestState::HostKeyUnknown(Box::new(key.clone()));
+                cx.notify();
+            });
+        });
+    }
+
+    fn test_host_key() -> SshHostKey {
+        SshHostKey {
+            host: "bastion.internal".to_string(),
+            port: 2222,
+            algorithm: "ssh-ed25519".to_string(),
+            fingerprint_sha256: "SHA256:test".to_string(),
+            public_key_openssh: "ssh-ed25519 AAAA".to_string(),
+        }
+    }
+
+    #[gpui_kit::test]
+    fn ssh_and_connection_edits_clear_a_pending_host_key_prompt(cx: &mut TestAppContext) {
+        let (view, vcx) = build_dialog_window(cx, edit_profile(), None);
+        let key = test_host_key();
+
+        let input_edits: Vec<fn(&ConnectionInputs) -> &Entity<InputState>> = vec![
+            |inputs| &inputs.ssh_host,
+            |inputs| &inputs.ssh_port,
+            |inputs| &inputs.ssh_username,
+            |inputs| &inputs.ssh_password,
+            |inputs| &inputs.ssh_key_path,
+            |inputs| &inputs.ssh_passphrase,
+            |inputs| &inputs.host,
+            |inputs| &inputs.port,
+        ];
+        for (index, pick) in input_edits.into_iter().enumerate() {
+            let generation = 10 + index as u64;
+            set_host_key_prompt(&view, vcx, &key, generation);
+            emit_input_change(&view, vcx, pick, &format!("edited-{index}"));
+            let (state, new_generation) = view.read_with(vcx, |view, _| {
+                (view.test_state.clone(), view.test_generation)
+            });
+            assert!(
+                matches!(state, TestState::Idle),
+                "input edit {index} must clear the pending host key prompt"
+            );
+            assert!(new_generation > generation);
+        }
+
+        set_host_key_prompt(&view, vcx, &key, 30);
+        vcx.update(|_, cx| {
+            view.update(cx, |view, cx| view.select_ssh_enabled(false, cx));
+        });
+        assert!(matches!(
+            view.read_with(vcx, |view, _| view.test_state.clone()),
+            TestState::Idle
+        ));
+        assert!(view.read_with(vcx, |view, _| view.test_generation) > 30);
+
+        set_host_key_prompt(&view, vcx, &key, 31);
+        vcx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.select_ssh_auth_kind(SshAuthKind::PrivateKey, cx)
+            });
+        });
+        assert!(matches!(
+            view.read_with(vcx, |view, _| view.test_state.clone()),
+            TestState::Idle
+        ));
+        assert!(view.read_with(vcx, |view, _| view.test_generation) > 31);
+
+        set_host_key_prompt(&view, vcx, &key, 32);
+        vcx.update(|_, cx| {
+            view.update(cx, |view, cx| view.select_auth_kind(AuthKind::ApiToken, cx));
+        });
+        assert!(matches!(
+            view.read_with(vcx, |view, _| view.test_state.clone()),
+            TestState::Idle
+        ));
+        assert!(view.read_with(vcx, |view, _| view.test_generation) > 32);
+    }
+
+    struct GatedHostKeyFactory {
+        gate: Arc<Semaphore>,
+        completed: Arc<AtomicUsize>,
+        host_key: SshHostKey,
+    }
+
+    #[async_trait]
+    impl ProviderFactory for GatedHostKeyFactory {
+        fn kind(&self) -> ServiceKind {
+            ServiceKind::Postgres
+        }
+
+        async fn connect(
+            &self,
+            _profile: &ConnectionProfile,
+            _secrets: Arc<dyn SecretStore>,
+        ) -> CoreResult<Arc<dyn ConnectionProvider>> {
+            let permit = self
+                .gate
+                .acquire()
+                .await
+                .map_err(|err| CoreError::Internal(err.to_string()))?;
+            permit.forget();
+            self.completed.fetch_add(1, Ordering::SeqCst);
+            Err(CoreError::SshHostKeyUnknown(Box::new(
+                self.host_key.clone(),
+            )))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn stale_test_results_are_ignored_after_edits(cx: &mut TestAppContext) {
+        let gate = Arc::new(Semaphore::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+        let key = test_host_key();
+        let factory = Arc::new(GatedHostKeyFactory {
+            gate: gate.clone(),
+            completed: completed.clone(),
+            host_key: key.clone(),
+        });
+        let (view, vcx) = build_dialog_window(cx, edit_profile(), Some(factory));
+        render_dialog(vcx);
+        emit_input_change(&view, vcx, |inputs| &inputs.secret, "hunter2");
+
+        vcx.update(|window, cx| {
+            view.update(cx, |view, cx| view.test_connection(window, cx));
+        });
+        vcx.run_until_parked();
+        let first_generation = view.read_with(vcx, |view, _| view.test_generation);
+        assert!(matches!(
+            view.read_with(vcx, |view, _| view.test_state.clone()),
+            TestState::Testing
+        ));
+
+        emit_input_change(
+            &view,
+            vcx,
+            |inputs| &inputs.ssh_host,
+            "other-bastion.internal",
+        );
+        let edited_generation = view.read_with(vcx, |view, _| view.test_generation);
+        assert!(edited_generation > first_generation);
+        assert!(matches!(
+            view.read_with(vcx, |view, _| view.test_state.clone()),
+            TestState::Idle
+        ));
+
+        gate.add_permits(1);
+        settle(vcx, |_| completed.load(Ordering::SeqCst) == 1);
+        render_dialog(vcx);
+        assert!(
+            matches!(
+                view.read_with(vcx, |view, _| view.test_state.clone()),
+                TestState::Idle
+            ),
+            "a result from before the edit must not restore the host key prompt"
+        );
+        assert_eq!(
+            view.read_with(vcx, |view, _| view.test_generation),
+            edited_generation
+        );
+
+        gate.add_permits(1);
+        vcx.update(|window, cx| {
+            view.update(cx, |view, cx| view.test_connection(window, cx));
+        });
+        settle(vcx, |vcx| {
+            matches!(
+                view.read_with(vcx, |view, _| view.test_state.clone()),
+                TestState::HostKeyUnknown(_)
+            )
+        });
+        match view.read_with(vcx, |view, _| view.test_state.clone()) {
+            TestState::HostKeyUnknown(found) => assert_eq!(*found, key),
+            other => panic!("expected HostKeyUnknown, got {other:?}"),
         }
     }
 }

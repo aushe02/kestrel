@@ -15,7 +15,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
-use gpui_kit::component::dialog::DialogFooter;
+use gpui_kit::component::dialog::{DialogFooter, DialogId};
 use gpui_kit::component::dock::{
     BasePanelView, DockArea, DockEvent, DockLayout, DockPlacement, NodeId, PaneRef, PanelId,
     panel_handle,
@@ -31,7 +31,7 @@ use gpui_kit::*;
 use kestrel_core::{
     AgentFocus, AuthMethod, CollectionType, ConnectionProfile, CoreResult, DiagramScope,
     Environment, InstallMode, LogTarget, ProviderRegistry, ResourceKind, ResourceRef, ServiceKind,
-    ShellContext, TableRef,
+    ShellContext, SshHostKey, TableRef,
 };
 use kestrel_terminal::{prepare_external_shell, sweep_stale_sessions};
 use uuid::Uuid;
@@ -613,6 +613,12 @@ pub struct WorkspaceView {
     terminal_restart_generations: HashMap<EntityId, u64>,
     /// Last profile snapshot the panel sync saw, used to detect deletions and edits.
     known_profiles: HashMap<Uuid, ConnectionProfile>,
+    /// Deduplicated SSH host key prompts waiting for user confirmation.
+    host_key_prompts: dialogs::HostKeyPromptQueue,
+    /// Dialog id of the open SSH host key confirmation modal, if any.
+    host_key_dialog_id: Option<DialogId>,
+    /// Entity of the open SSH host key confirmation modal, if any.
+    host_key_dialog_view: Option<Entity<dialogs::SshHostKeyDialogView>>,
     sidebar_collapsed: bool,
     sidebar_width: Pixels,
     sidebar_state: Entity<ResizableState>,
@@ -789,9 +795,24 @@ impl WorkspaceView {
         subscriptions.push(cx.subscribe_in(
             &connections,
             window,
-            |this, _, event: &ConnectionEvent, window, cx| {
-                if matches!(event, ConnectionEvent::StateChanged(_)) {
-                    this.try_open_demo(window, cx);
+            |this, _, event: &ConnectionEvent, window, cx| match event {
+                ConnectionEvent::StateChanged(_) | ConnectionEvent::CatalogChanged(..) => {
+                    if matches!(event, ConnectionEvent::StateChanged(_)) {
+                        this.try_open_demo(window, cx);
+                    }
+                }
+                ConnectionEvent::HostKeyUnknown {
+                    profile_id,
+                    database,
+                    host_key,
+                } => {
+                    this.handle_host_key_unknown(
+                        *profile_id,
+                        database.clone(),
+                        host_key.clone(),
+                        window,
+                        cx,
+                    );
                 }
             },
         ));
@@ -854,6 +875,7 @@ impl WorkspaceView {
             .iter()
             .map(|profile| (profile.id, profile.clone()))
             .collect();
+        let host_key_prompts = dialogs::HostKeyPromptQueue::default();
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
@@ -873,6 +895,9 @@ impl WorkspaceView {
             terminal_panels: HashMap::new(),
             terminal_restart_generations: HashMap::new(),
             known_profiles,
+            host_key_prompts,
+            host_key_dialog_id: None,
+            host_key_dialog_view: None,
             sidebar_collapsed: false,
             sidebar_width: SIDEBAR_DEFAULT_WIDTH,
             sidebar_state,
@@ -903,6 +928,149 @@ impl WorkspaceView {
             dock_press,
             focus_handle,
             _subscriptions: subscriptions,
+        }
+    }
+
+    /// Queues an unknown SSH host key from a connection attempt and opens the modal when needed.
+    fn handle_host_key_unknown(
+        &mut self,
+        profile_id: Uuid,
+        database: Option<String>,
+        host_key: SshHostKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .host_key_prompts
+            .enqueue(profile_id, database, host_key)
+        {
+            self.open_host_key_prompt(window, cx);
+        }
+    }
+
+    /// Opens the host key confirmation modal for the active queued prompt.
+    fn open_host_key_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.host_key_dialog_id.is_some() {
+            return;
+        }
+        let Some(host_key) = self
+            .host_key_prompts
+            .active()
+            .map(|prompt| prompt.host_key.clone())
+        else {
+            return;
+        };
+        let trust_workspace = cx.entity().downgrade();
+        let cancel_workspace = cx.entity().downgrade();
+        let close_workspace = cx.entity().downgrade();
+        let on_trust = move |window: &mut Window, cx: &mut App| {
+            let _ = trust_workspace.update(cx, |this, cx| this.trust_active_host_key(window, cx));
+        };
+        let on_cancel = move |window: &mut Window, cx: &mut App| {
+            let _ = cancel_workspace.update(cx, |this, cx| this.cancel_active_host_key(window, cx));
+        };
+        let on_close = move |window: &mut Window, cx: &mut App| {
+            let _ = close_workspace.update(cx, |this, cx| {
+                this.handle_host_key_dialog_dismissed(window, cx)
+            });
+        };
+        let (dialog_id, view) =
+            dialogs::open_ssh_host_key_dialog(host_key, on_trust, on_cancel, on_close, window, cx);
+        self.host_key_dialog_id = Some(dialog_id);
+        self.host_key_dialog_view = Some(view);
+    }
+
+    /// Clears the modal state and discards the active prompt after a framework dismissal
+    /// (Escape, backdrop press or the title-bar close button).
+    fn handle_host_key_dialog_dismissed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The dialog framework already closed the modal; clear our handles before promoting so a
+        // queued prompt opens a fresh modal instead of updating the closed view.
+        self.host_key_dialog_id = None;
+        self.host_key_dialog_view = None;
+        if self.host_key_prompts.take_active().is_none() {
+            return;
+        }
+        self.advance_host_key_prompt(window, cx);
+    }
+
+    /// Trusts the exact host key shown in the active prompt and retries every queued attempt.
+    fn trust_active_host_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = self.host_key_prompts.active().cloned() else {
+            return;
+        };
+        match AppServices::global(cx)
+            .ssh_host_keys
+            .trust(&prompt.host_key)
+        {
+            Ok(()) => {
+                let Some(active) = self.host_key_prompts.take_active() else {
+                    return;
+                };
+                let host = active.host_key.host.clone();
+                let port = active.host_key.port;
+                let mut retries = active.retries;
+                // A trusted key applies to the whole `host:port`, so any queued prompt for a
+                // different fingerprint of that endpoint must be retried against the host-key
+                // store rather than offered for trust. The store will refuse a changed key.
+                for evicted in self.host_key_prompts.take_queued_for_endpoint(&host, port) {
+                    for retry in evicted.retries {
+                        if !retries.contains(&retry) {
+                            retries.push(retry);
+                        }
+                    }
+                }
+                let profiles = self.profiles.clone();
+                for retry in retries {
+                    if profiles.read(cx).profile(retry.profile_id).is_none() {
+                        continue;
+                    }
+                    match retry.database {
+                        Some(database) => {
+                            self.connections.update(cx, |manager, cx| {
+                                manager.ensure_database_connected(retry.profile_id, database, cx);
+                            });
+                        }
+                        None => {
+                            self.connections.update(cx, |manager, cx| {
+                                manager.ensure_connected(retry.profile_id, cx);
+                            });
+                        }
+                    }
+                }
+                self.advance_host_key_prompt(window, cx);
+            }
+            Err(err) => {
+                let message = format!("Could not trust SSH host key: {err}");
+                if let Some(view) = self.host_key_dialog_view.clone() {
+                    view.update(cx, |view, cx| view.set_error(Some(message), cx));
+                } else {
+                    self.profiles.update(cx, |model, cx| {
+                        model.set_status(StatusMessage::error(message), cx)
+                    });
+                }
+            }
+        }
+    }
+
+    /// Dismisses the active host key prompt without trusting the key or retrying its profiles.
+    fn cancel_active_host_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.host_key_prompts.take_active().is_none() {
+            return;
+        }
+        self.advance_host_key_prompt(window, cx);
+    }
+
+    /// Closes the current modal and opens a fresh one for the next queued prompt, if any.
+    ///
+    /// `close_dialog_by_id` does not invoke the dialog's `on_close` callback, so this path owns
+    /// clearing the handles itself.
+    fn advance_host_key_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(dialog_id) = self.host_key_dialog_id.take() {
+            window.close_dialog_by_id(dialog_id, cx);
+        }
+        self.host_key_dialog_view = None;
+        if self.host_key_prompts.promote_next().is_some() {
+            self.open_host_key_prompt(window, cx);
         }
     }
 
@@ -5797,8 +5965,8 @@ mod tests {
         ProviderFactory, ProviderRegistry, PublishOutcome, PublishRequest, QueryRequest, QueueInfo,
         QueueProvider, ResourceDetail, ResourceKind, ResourceProvider, ResourceRef,
         ResourceSummary, RoutineKind, RoutineRef, SecretKey, SecretStore, ServiceKind,
-        ShellContext, SqlProposal, SqlProvider, SqlVerification, StagedUpdate, TableId, TableRef,
-        TabularResult, TlsMode, TriggerOutcome,
+        ShellContext, SqlProposal, SqlProvider, SqlVerification, SshHostKey, SshHostKeyStore,
+        StagedUpdate, TableId, TableRef, TabularResult, TlsMode, TriggerOutcome,
     };
     use kestrel_terminal::{
         EventSink, ExternalTerminalLauncher, PreparedShell, ShellSpec, TermHandle, TerminalBackend,
@@ -5810,7 +5978,8 @@ mod tests {
         OpenPanel, PanelFlavor, ResourceRoute, SessionPhase, WorkspaceView,
         connection_parameters_changed, is_sql_kind, panel_flavor_for, panel_group, route_resource,
     };
-    use crate::connections::ConnectionStatus;
+    use crate::connections::{ConnectionEvent, ConnectionStatus};
+    use crate::dialogs::PendingHostKeyRetry;
     use crate::explorer::ExplorerEvent;
     use crate::panels::{
         DiagramLoadState, DiagramPanel, K8sTerminalState, SqlPanel, TerminalServices,
@@ -6025,8 +6194,530 @@ mod tests {
         });
         assert!(
             connection_parameters_changed(&profile, &ssh),
-            "changing the SSH bastion must reconnect"
+            "enabling the SSH bastion must reconnect"
         );
+
+        let mut ssh_host = ssh.clone();
+        ssh_host.ssh.as_mut().expect("ssh").host = "other-bastion.internal".to_string();
+        assert!(
+            connection_parameters_changed(&ssh, &ssh_host),
+            "changing the SSH bastion host must reconnect"
+        );
+
+        let mut ssh_port = ssh.clone();
+        ssh_port.ssh.as_mut().expect("ssh").port = 2222;
+        assert!(
+            connection_parameters_changed(&ssh, &ssh_port),
+            "changing the SSH bastion port must reconnect"
+        );
+
+        let mut ssh_username = ssh.clone();
+        ssh_username.ssh.as_mut().expect("ssh").username = "deploy".to_string();
+        assert!(
+            connection_parameters_changed(&ssh, &ssh_username),
+            "changing the SSH bastion username must reconnect"
+        );
+
+        let mut ssh_auth = ssh.clone();
+        ssh_auth.ssh.as_mut().expect("ssh").auth = kestrel_core::SshAuth::PrivateKey {
+            path: "~/.ssh/id_ed25519".to_string(),
+            passphrase_secret_key: None,
+        };
+        assert!(
+            connection_parameters_changed(&ssh, &ssh_auth),
+            "changing the SSH authentication method must reconnect"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn editing_ssh_bastion_settings_reconnects_the_active_connection(cx: &mut TestAppContext) {
+        let mut profile = test_profile("tunneled");
+        profile.ssh = Some(kestrel_core::SshTunnel {
+            host: "bastion-a.internal".to_string(),
+            port: 22,
+            username: "ops".to_string(),
+            auth: kestrel_core::SshAuth::Agent,
+        });
+        let id = profile.id;
+        let counters = Arc::new(SqlCounters::default());
+        let (workspace, vcx) =
+            build_workspace_with(cx, vec![profile.clone()], None, counters.clone());
+
+        open_new_console(&workspace, vcx, id, None);
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| this.connections.read(cx).is_connected(id))
+        });
+        assert_eq!(counters.connects(), 1);
+
+        let mut edited = profile.clone();
+        edited.ssh.as_mut().expect("ssh").host = "bastion-b.internal".to_string();
+        save_profile_from_model(&workspace, vcx, edited);
+        settle(vcx, |vcx| {
+            counters.connects() >= 2
+                && workspace.read_with(vcx, |this, cx| this.connections.read(cx).is_connected(id))
+        });
+        assert_eq!(
+            counters.connects(),
+            2,
+            "editing the SSH bastion must reconnect the active session"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn host_key_prompt_deduplicates_and_trust_retries_all_profiles(cx: &mut TestAppContext) {
+        let first = test_profile("first");
+        let second = test_profile("second");
+        let first_id = first.id;
+        let second_id = second.id;
+        let counters = Arc::new(SqlCounters::default());
+        let (workspace, vcx) =
+            build_workspace_with(cx, vec![first, second], None, counters.clone());
+        let host_keys = install_recording_host_keys(vcx);
+        let key = test_host_key("bastion.internal", "SHA256:dedup");
+
+        emit_host_key_unknown(&workspace, vcx, first_id, key.clone());
+        emit_host_key_unknown(&workspace, vcx, second_id, key.clone());
+        render_workspace(vcx);
+
+        assert!(
+            vcx.debug_bounds("ssh-host-key-dialog").is_some(),
+            "unknown host key opens the confirmation modal"
+        );
+        let (retries, active_key, queued) = workspace.read_with(vcx, |this, _| {
+            let active = this.host_key_prompts.active().expect("active prompt");
+            (
+                active.retries.clone(),
+                active.host_key.clone(),
+                this.host_key_prompts.queued_len(),
+            )
+        });
+        assert_eq!(
+            retries,
+            vec![
+                PendingHostKeyRetry {
+                    profile_id: first_id,
+                    database: None,
+                },
+                PendingHostKeyRetry {
+                    profile_id: second_id,
+                    database: None,
+                },
+            ]
+        );
+        assert_eq!(active_key, key);
+        assert_eq!(queued, 0, "duplicate keys share one prompt");
+        assert!(host_keys.trusted().is_empty());
+        assert_eq!(counters.connects(), 0);
+
+        click_debug_id(vcx, "ssh-host-key-trust");
+        render_workspace(vcx);
+
+        assert_eq!(host_keys.trusted(), vec![key]);
+        assert!(
+            vcx.debug_bounds("ssh-host-key-dialog").is_none(),
+            "trusting the last prompt closes the modal"
+        );
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                let manager = this.connections.read(cx);
+                manager.is_connected(first_id) && manager.is_connected(second_id)
+            })
+        });
+        assert_eq!(
+            counters.connects(),
+            2,
+            "trusting a deduplicated prompt retries every queued profile"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn cancelling_host_key_prompt_does_not_trust_or_retry(cx: &mut TestAppContext) {
+        let profile = test_profile("cancel");
+        let id = profile.id;
+        let counters = Arc::new(SqlCounters::default());
+        let (workspace, vcx) = build_workspace_with(cx, vec![profile], None, counters.clone());
+        let host_keys = install_recording_host_keys(vcx);
+        let key = test_host_key("bastion.internal", "SHA256:cancel");
+
+        emit_host_key_unknown(&workspace, vcx, id, key);
+        render_workspace(vcx);
+        assert!(vcx.debug_bounds("ssh-host-key-dialog").is_some());
+
+        click_debug_id(vcx, "ssh-host-key-cancel");
+        render_workspace(vcx);
+
+        assert!(
+            host_keys.trusted().is_empty(),
+            "cancelling must never trust the presented key"
+        );
+        assert_eq!(counters.connects(), 0);
+        assert!(vcx.debug_bounds("ssh-host-key-dialog").is_none());
+        assert!(workspace.read_with(vcx, |this, _| { this.host_key_prompts.active().is_none() }));
+    }
+
+    #[gpui_kit::test]
+    fn different_host_keys_queue_and_show_next(cx: &mut TestAppContext) {
+        let first = test_profile("first");
+        let second = test_profile("second");
+        let first_id = first.id;
+        let second_id = second.id;
+        let counters = Arc::new(SqlCounters::default());
+        let (workspace, vcx) =
+            build_workspace_with(cx, vec![first, second], None, counters.clone());
+        let host_keys = install_recording_host_keys(vcx);
+        let first_key = test_host_key("bastion-a.internal", "SHA256:first");
+        let second_key = test_host_key("bastion-b.internal", "SHA256:second");
+
+        emit_host_key_unknown(&workspace, vcx, first_id, first_key.clone());
+        emit_host_key_unknown(&workspace, vcx, second_id, second_key.clone());
+        render_workspace(vcx);
+
+        let first_view = workspace.read_with(vcx, |this, _| {
+            this.host_key_dialog_view.clone().expect("dialog view")
+        });
+        assert_eq!(
+            first_view.read_with(vcx, |view, _| view.host_key().clone()),
+            first_key
+        );
+        assert_eq!(
+            workspace.read_with(vcx, |this, _| { this.host_key_prompts.queued_len() }),
+            1
+        );
+
+        click_debug_id(vcx, "ssh-host-key-trust");
+        render_workspace(vcx);
+        assert_eq!(host_keys.trusted(), vec![first_key.clone()]);
+        assert!(
+            vcx.debug_bounds("ssh-host-key-dialog").is_some(),
+            "the queued prompt is shown after the first one is resolved"
+        );
+        assert_eq!(
+            first_view.read_with(vcx, |view, _| view.host_key().clone()),
+            first_key,
+            "the closed dialog view is never mutated to show the next key"
+        );
+        let second_view = workspace.read_with(vcx, |this, _| {
+            this.host_key_dialog_view
+                .clone()
+                .expect("fresh dialog view for the next prompt")
+        });
+        assert_eq!(
+            second_view.read_with(vcx, |view, _| view.host_key().clone()),
+            second_key
+        );
+        let active_retries = workspace.read_with(vcx, |this, _| {
+            this.host_key_prompts
+                .active()
+                .expect("second active prompt")
+                .retries
+                .clone()
+        });
+        assert_eq!(
+            active_retries,
+            vec![PendingHostKeyRetry {
+                profile_id: second_id,
+                database: None,
+            }]
+        );
+
+        click_debug_id(vcx, "ssh-host-key-trust");
+        render_workspace(vcx);
+        assert_eq!(host_keys.trusted(), vec![first_key, second_key]);
+        assert!(vcx.debug_bounds("ssh-host-key-dialog").is_none());
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                let manager = this.connections.read(cx);
+                manager.is_connected(first_id) && manager.is_connected(second_id)
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn dismissing_host_key_prompt_with_escape_reopens_for_the_same_key(cx: &mut TestAppContext) {
+        let profile = test_profile("dismiss");
+        let id = profile.id;
+        let counters = Arc::new(SqlCounters::default());
+        let (workspace, vcx) = build_workspace_with(cx, vec![profile], None, counters.clone());
+        let host_keys = install_recording_host_keys(vcx);
+        let key = test_host_key("bastion.internal", "SHA256:dismiss");
+
+        emit_host_key_unknown(&workspace, vcx, id, key.clone());
+        render_workspace(vcx);
+        assert!(vcx.debug_bounds("ssh-host-key-dialog").is_some());
+
+        vcx.update(|window, cx| window.press("escape", cx));
+        render_workspace(vcx);
+
+        assert!(
+            vcx.debug_bounds("ssh-host-key-dialog").is_none(),
+            "Escape closes the host key modal"
+        );
+        assert!(workspace.read_with(vcx, |this, _| {
+            this.host_key_prompts.active().is_none()
+                && this.host_key_dialog_id.is_none()
+                && this.host_key_dialog_view.is_none()
+        }));
+        assert!(host_keys.trusted().is_empty());
+        assert_eq!(counters.connects(), 0);
+
+        emit_host_key_unknown(&workspace, vcx, id, key.clone());
+        render_workspace(vcx);
+
+        assert!(
+            vcx.debug_bounds("ssh-host-key-dialog").is_some(),
+            "a repeated unknown key reopens the modal after a dismissal"
+        );
+        let view = workspace.read_with(vcx, |this, _| {
+            this.host_key_dialog_view.clone().expect("dialog view")
+        });
+        assert_eq!(view.read_with(vcx, |view, _| view.host_key().clone()), key);
+
+        click_debug_id(vcx, "ssh-host-key-trust");
+        render_workspace(vcx);
+        assert_eq!(host_keys.trusted(), vec![key]);
+    }
+
+    #[gpui_kit::test]
+    fn dismissing_host_key_prompt_with_escape_shows_the_queued_key(cx: &mut TestAppContext) {
+        let first = test_profile("first");
+        let second = test_profile("second");
+        let first_id = first.id;
+        let second_id = second.id;
+        let counters = Arc::new(SqlCounters::default());
+        let (workspace, vcx) =
+            build_workspace_with(cx, vec![first, second], None, counters.clone());
+        let host_keys = install_recording_host_keys(vcx);
+        let first_key = test_host_key("bastion-a.internal", "SHA256:first");
+        let second_key = test_host_key("bastion-b.internal", "SHA256:second");
+
+        emit_host_key_unknown(&workspace, vcx, first_id, first_key);
+        emit_host_key_unknown(&workspace, vcx, second_id, second_key.clone());
+        render_workspace(vcx);
+        assert!(vcx.debug_bounds("ssh-host-key-dialog").is_some());
+
+        vcx.update(|window, cx| window.press("escape", cx));
+        render_workspace(vcx);
+
+        assert!(
+            vcx.debug_bounds("ssh-host-key-dialog").is_some(),
+            "dismissing the first prompt opens the next queued one"
+        );
+        let view = workspace.read_with(vcx, |this, _| {
+            this.host_key_dialog_view
+                .clone()
+                .expect("fresh dialog view for the queued key")
+        });
+        assert_eq!(
+            view.read_with(vcx, |view, _| view.host_key().clone()),
+            second_key
+        );
+        assert!(workspace.read_with(vcx, |this, _| {
+            this.host_key_prompts
+                .active()
+                .is_some_and(|prompt| prompt.host_key == second_key)
+                && this.host_key_prompts.queued_len() == 0
+        }));
+        assert!(host_keys.trusted().is_empty());
+        assert_eq!(counters.connects(), 0);
+    }
+
+    #[gpui_kit::test]
+    fn trusting_one_fingerprint_evicts_other_fingerprints_for_same_endpoint(
+        cx: &mut TestAppContext,
+    ) {
+        let first = test_profile("first");
+        let second = test_profile("second");
+        let first_id = first.id;
+        let second_id = second.id;
+        let counters = Arc::new(SqlCounters::default());
+        let (workspace, vcx) =
+            build_workspace_with(cx, vec![first, second], None, counters.clone());
+        let host_keys = install_recording_host_keys(vcx);
+        let first_key = test_host_key("Bastion.Internal", "SHA256:first");
+        let second_key = test_host_key("bastion.internal", "SHA256:second");
+
+        emit_host_key_unknown(&workspace, vcx, first_id, first_key.clone());
+        emit_host_key_unknown(&workspace, vcx, second_id, second_key);
+        render_workspace(vcx);
+
+        assert!(workspace.read_with(vcx, |this, _| {
+            this.host_key_prompts
+                .active()
+                .is_some_and(|prompt| prompt.host_key == first_key)
+                && this.host_key_prompts.queued_len() == 1
+        }));
+
+        click_debug_id(vcx, "ssh-host-key-trust");
+        render_workspace(vcx);
+
+        assert_eq!(
+            host_keys.trusted(),
+            vec![first_key],
+            "only the exact key shown is trusted"
+        );
+        assert!(
+            vcx.debug_bounds("ssh-host-key-dialog").is_none(),
+            "the different fingerprint must not open a second trust prompt"
+        );
+        assert!(workspace.read_with(vcx, |this, _| {
+            this.host_key_prompts.active().is_none() && this.host_key_prompts.queued_len() == 0
+        }));
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                let manager = this.connections.read(cx);
+                manager.is_connected(first_id) && manager.is_connected(second_id)
+            })
+        });
+        assert_eq!(
+            counters.connects(),
+            2,
+            "the evicted prompt's profile is retried against the host-key store"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn host_key_trust_failure_keeps_the_modal_and_queued_prompts(cx: &mut TestAppContext) {
+        let first = test_profile("first");
+        let second = test_profile("second");
+        let first_id = first.id;
+        let second_id = second.id;
+        let counters = Arc::new(SqlCounters::default());
+        let (workspace, vcx) =
+            build_workspace_with(cx, vec![first, second], None, counters.clone());
+        let host_keys = install_recording_host_keys(vcx);
+        *host_keys
+            .failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some("keyring unavailable".to_string());
+        let first_key = test_host_key("bastion-a.internal", "SHA256:first");
+        let second_key = test_host_key("bastion-b.internal", "SHA256:second");
+
+        emit_host_key_unknown(&workspace, vcx, first_id, first_key.clone());
+        emit_host_key_unknown(&workspace, vcx, second_id, second_key);
+        render_workspace(vcx);
+
+        click_debug_id(vcx, "ssh-host-key-trust");
+        render_workspace(vcx);
+
+        assert!(host_keys.trusted().is_empty());
+        assert!(
+            vcx.debug_bounds("ssh-host-key-dialog").is_some(),
+            "a failed trust keeps the modal open"
+        );
+        assert!(
+            vcx.debug_bounds("ssh-host-key-error").is_some(),
+            "the trust failure is shown in the modal"
+        );
+        let view = workspace.read_with(vcx, |this, _| {
+            this.host_key_dialog_view.clone().expect("dialog view")
+        });
+        assert!(view.read_with(vcx, |view, _| {
+            view.error()
+                .is_some_and(|error| error.contains("keyring unavailable"))
+        }));
+        assert!(workspace.read_with(vcx, |this, _| {
+            let active = this.host_key_prompts.active().expect("active prompt");
+            active.host_key == first_key
+                && active.retries
+                    == vec![PendingHostKeyRetry {
+                        profile_id: first_id,
+                        database: None,
+                    }]
+                && this.host_key_prompts.queued_len() == 1
+        }));
+        assert_eq!(counters.connects(), 0);
+    }
+
+    #[gpui_kit::test]
+    fn double_clicking_trust_does_not_trust_the_next_queued_key(cx: &mut TestAppContext) {
+        let first = test_profile("first");
+        let second = test_profile("second");
+        let first_id = first.id;
+        let second_id = second.id;
+        let counters = Arc::new(SqlCounters::default());
+        let (workspace, vcx) =
+            build_workspace_with(cx, vec![first, second], None, counters.clone());
+        let host_keys = install_recording_host_keys(vcx);
+        let first_key = test_host_key("bastion-a.internal", "SHA256:first");
+        let second_key = test_host_key("bastion-b.internal", "SHA256:second");
+
+        emit_host_key_unknown(&workspace, vcx, first_id, first_key.clone());
+        emit_host_key_unknown(&workspace, vcx, second_id, second_key.clone());
+        render_workspace(vcx);
+
+        vcx.update(|window, cx| {
+            window.double_click("ssh-host-key-trust", cx);
+        });
+        render_workspace(vcx);
+
+        assert_eq!(
+            host_keys.trusted(),
+            vec![first_key.clone()],
+            "the second click must not trust the unseen queued key"
+        );
+        assert!(vcx.debug_bounds("ssh-host-key-dialog").is_some());
+        let view = workspace.read_with(vcx, |this, _| {
+            this.host_key_dialog_view
+                .clone()
+                .expect("fresh dialog for the queued key")
+        });
+        assert_eq!(
+            view.read_with(vcx, |view, _| view.host_key().clone()),
+            second_key
+        );
+
+        click_debug_id(vcx, "ssh-host-key-trust");
+        render_workspace(vcx);
+        assert_eq!(host_keys.trusted(), vec![first_key, second_key]);
+        assert!(vcx.debug_bounds("ssh-host-key-dialog").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn trusting_database_prompt_retries_that_database_and_skips_missing_profiles(
+        cx: &mut TestAppContext,
+    ) {
+        let profile = test_profile("database");
+        let id = profile.id;
+        let missing_id = Uuid::new_v4();
+        let counters = Arc::new(SqlCounters::default());
+        let (workspace, vcx) = build_workspace_with(cx, vec![profile], None, counters.clone());
+        let host_keys = install_recording_host_keys(vcx);
+        let key = test_host_key("bastion.internal", "SHA256:database");
+
+        emit_host_key_unknown_for(
+            &workspace,
+            vcx,
+            id,
+            Some("analytics".to_string()),
+            key.clone(),
+        );
+        emit_host_key_unknown(&workspace, vcx, missing_id, key.clone());
+        render_workspace(vcx);
+
+        click_debug_id(vcx, "ssh-host-key-trust");
+        render_workspace(vcx);
+
+        assert_eq!(host_keys.trusted(), vec![key]);
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.connections.read(cx).database_status(id, "analytics")
+                    == ConnectionStatus::Ready
+            })
+        });
+        assert_eq!(
+            workspace.read_with(vcx, |this, cx| { this.connections.read(cx).status(id) }),
+            ConnectionStatus::Idle,
+            "only the failed secondary database session was retried"
+        );
+        assert_eq!(
+            workspace.read_with(vcx, |this, cx| {
+                this.connections.read(cx).status(missing_id)
+            }),
+            ConnectionStatus::Idle,
+            "deleted profiles are skipped instead of leaving a Failed session"
+        );
+        assert_eq!(counters.connects(), 1);
     }
 
     #[gpui_kit::test]
@@ -6761,6 +7452,94 @@ mod tests {
             workspace.update(cx, |this, cx| {
                 this.profiles
                     .update(cx, |model, cx| model.save(profile, None, cx).detach());
+            });
+        });
+        vcx.run_until_parked();
+    }
+
+    #[derive(Default)]
+    struct RecordingHostKeyStore {
+        trusted: Mutex<Vec<SshHostKey>>,
+        failure: Mutex<Option<String>>,
+    }
+
+    impl RecordingHostKeyStore {
+        fn trusted(&self) -> Vec<SshHostKey> {
+            self.trusted
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+    }
+
+    impl SshHostKeyStore for RecordingHostKeyStore {
+        fn trust(&self, key: &SshHostKey) -> CoreResult<()> {
+            let mut failure = self
+                .failure
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(message) = failure.take() {
+                return Err(CoreError::Internal(message));
+            }
+            drop(failure);
+            self.trusted
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(key.clone());
+            Ok(())
+        }
+    }
+
+    fn install_recording_host_keys(vcx: &mut VisualTestContext) -> Arc<RecordingHostKeyStore> {
+        let store = Arc::new(RecordingHostKeyStore::default());
+        vcx.update(|_, cx| {
+            let services = AppServices::global(cx);
+            cx.set_global(AppServices {
+                profiles: services.profiles.clone(),
+                secrets: services.secrets.clone(),
+                providers: services.providers.clone(),
+                ai: services.ai.clone(),
+                startup_warning: services.startup_warning.clone(),
+                ssh_host_keys: store.clone(),
+            });
+        });
+        store
+    }
+
+    fn test_host_key(host: &str, fingerprint: &str) -> SshHostKey {
+        SshHostKey {
+            host: host.to_string(),
+            port: 2222,
+            algorithm: "ssh-ed25519".to_string(),
+            fingerprint_sha256: fingerprint.to_string(),
+            public_key_openssh: "ssh-ed25519 AAAA".to_string(),
+        }
+    }
+
+    fn emit_host_key_unknown(
+        workspace: &Entity<WorkspaceView>,
+        vcx: &mut VisualTestContext,
+        profile_id: Uuid,
+        host_key: SshHostKey,
+    ) {
+        emit_host_key_unknown_for(workspace, vcx, profile_id, None, host_key);
+    }
+
+    fn emit_host_key_unknown_for(
+        workspace: &Entity<WorkspaceView>,
+        vcx: &mut VisualTestContext,
+        profile_id: Uuid,
+        database: Option<String>,
+        host_key: SshHostKey,
+    ) {
+        let connections = workspace.read_with(vcx, |this, _| this.connections.clone());
+        vcx.update(|_, cx| {
+            connections.update(cx, |_, cx| {
+                cx.emit(ConnectionEvent::HostKeyUnknown {
+                    profile_id,
+                    database,
+                    host_key,
+                });
             });
         });
         vcx.run_until_parked();

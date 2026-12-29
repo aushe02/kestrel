@@ -383,6 +383,7 @@ impl ObjectExplorer {
                 self.reload_expanded_nodes(id, cx);
                 self.advance_reveal(id, cx);
             }
+            ConnectionEvent::HostKeyUnknown { .. } => {}
         }
         cx.notify();
     }

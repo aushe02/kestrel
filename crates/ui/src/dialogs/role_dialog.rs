@@ -848,6 +848,7 @@ impl RoleDialogView {
                             | CatalogScope::AdminObjects { .. }
                     )
             }
+            ConnectionEvent::HostKeyUnknown { .. } => false,
         };
         if !relevant {
             return;

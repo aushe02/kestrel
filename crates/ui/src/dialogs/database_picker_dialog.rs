@@ -222,6 +222,7 @@ impl DatabasePickerDialogView {
                         *id == this.connection_id
                             && matches!(scope, CatalogScope::All | CatalogScope::Databases)
                     }
+                    ConnectionEvent::HostKeyUnknown { .. } => false,
                 };
                 if relevant {
                     this.sync_state(cx);
