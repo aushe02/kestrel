@@ -84,6 +84,16 @@ pub(crate) fn safe_core_error_message(err: &CoreError) -> String {
             "database connection failed (host and connection details hidden)".to_string()
         }
         CoreError::Auth(_) => "database authentication failed (credentials hidden)".to_string(),
+        CoreError::Ssh { stage, .. } => {
+            format!("SSH tunnel {stage} failed (bastion and connection details hidden)")
+        }
+        CoreError::SshHostKeyUnknown(_) => {
+            "SSH host key is not trusted (bastion details hidden)".to_string()
+        }
+        CoreError::SshHostKeyChanged { .. } => {
+            "SSH host key changed; connection refused (bastion and known_hosts details hidden)"
+                .to_string()
+        }
         other => other.to_string(),
     }
 }
@@ -1362,6 +1372,41 @@ mod tests {
             token.is_cancelled(),
             "dropping the stream must cancel the provider token"
         );
+    }
+
+    #[test]
+    fn safe_core_error_message_hides_ssh_hosts_and_paths() {
+        let host = "bastion.secret.internal";
+        let key_path = "/home/alice/.ssh/id_ed25519";
+        let known_hosts_path = "/home/alice/.ssh/known_hosts";
+        let errors = [
+            CoreError::Ssh {
+                stage: kestrel_core::SshStage::Handshake,
+                message: format!("failed to connect to {host} using {key_path}"),
+            },
+            CoreError::SshHostKeyUnknown(Box::new(kestrel_core::SshHostKey {
+                host: host.to_string(),
+                port: 22,
+                algorithm: "ssh-ed25519".to_string(),
+                fingerprint_sha256: "SHA256:secret-fingerprint".to_string(),
+                public_key_openssh: "ssh-ed25519 AAAA".to_string(),
+            })),
+            CoreError::SshHostKeyChanged {
+                file: known_hosts_path.to_string(),
+                line: 4,
+            },
+        ];
+        for err in errors {
+            let message = safe_core_error_message(&err);
+            for sensitive in [
+                host,
+                key_path,
+                known_hosts_path,
+                "SHA256:secret-fingerprint",
+            ] {
+                assert!(!message.contains(sensitive), "{message}");
+            }
+        }
     }
 
     #[tokio::test]

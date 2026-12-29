@@ -501,6 +501,8 @@ impl ConnectionFormData {
             tags: self.tags.clone(),
             visible_databases: self.visible_databases.clone(),
             color: self.color,
+            ssh: None,
+            dial_addr: None,
         };
 
         if let Err(err) = profile.validate() {
@@ -833,6 +835,8 @@ impl ConnectionDialogView {
             tags: self.form.tags.clone(),
             visible_databases: self.form.visible_databases.clone(),
             color: self.form.color,
+            ssh: None,
+            dial_addr: None,
         };
 
         self.suggestions_task = Some(cx.spawn(async move |this, cx| {

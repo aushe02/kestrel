@@ -3,6 +3,7 @@
 //! Profiles are stored as a pretty-printed JSON document in the platform configuration directory,
 //! or in memory for tests. Secrets are never persisted here; only keyring entry names are.
 
+use std::fmt;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -13,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::{CoreError, CoreResult};
-use crate::profile::{ConnectionProfile, PROFILE_SCHEMA_VERSION};
+use crate::profile::{ConnectionProfile, PROFILE_SCHEMA_VERSION, SecretKey};
 use crate::secrets::SecretStore;
 
 /// Persistence for connection profiles.
@@ -222,6 +223,61 @@ fn default_schema_version() -> u32 {
     PROFILE_SCHEMA_VERSION
 }
 
+/// Change to apply to one secret entry while saving a profile.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub enum SecretChange {
+    /// Leave the existing secret untouched.
+    #[default]
+    Keep,
+    /// Store a new secret value.
+    Set(String),
+    /// Delete the existing secret.
+    Clear,
+}
+
+impl fmt::Debug for SecretChange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Keep => f.write_str("Keep"),
+            Self::Clear => f.write_str("Clear"),
+            Self::Set(_) => f.write_str("Set(\"[REDACTED]\")"),
+        }
+    }
+}
+
+/// Secret updates applied alongside a profile save.
+///
+/// `primary` targets the service credential key and `ssh` targets the SSH tunnel secret (password
+/// or private key passphrase), when the profile's authentication method uses one.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProfileSecretChanges {
+    /// Change for the primary service credential.
+    pub primary: SecretChange,
+    /// Change for the SSH tunnel credential.
+    pub ssh: SecretChange,
+}
+
+struct AppliedSecretChange {
+    key: SecretKey,
+    previous: Option<String>,
+}
+
+fn rollback_secret_changes(secrets: &dyn SecretStore, applied: &[AppliedSecretChange]) {
+    for change in applied.iter().rev() {
+        let result = match &change.previous {
+            Some(value) => secrets.set(&change.key, value),
+            None => secrets.delete(&change.key),
+        };
+        if let Err(err) = result {
+            tracing::warn!(
+                error = %err,
+                secret_key = %change.key,
+                "failed to roll back secret after profile save failure"
+            );
+        }
+    }
+}
+
 /// High level profile operations combining a [`ProfileStore`] with a [`SecretStore`].
 pub struct ProfileService {
     store: Arc<dyn ProfileStore>,
@@ -263,6 +319,35 @@ impl ProfileService {
         new_secret: Option<String>,
         remove_existing_secret: bool,
     ) -> CoreResult<()> {
+        let primary = match new_secret {
+            Some(secret) => SecretChange::Set(secret),
+            None if remove_existing_secret => SecretChange::Clear,
+            None => SecretChange::Keep,
+        };
+        self.save_with_secrets(
+            profile,
+            ProfileSecretChanges {
+                primary,
+                ssh: SecretChange::Keep,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Validates and persists a profile together with atomic secret changes for the service
+    /// credential and the SSH tunnel credential.
+    ///
+    /// Previously existing values for modified entries are captured first. If applying a later
+    /// secret change or persisting the profile fails, all already-applied secret changes are
+    /// rolled back as best as possible so the keyring stays consistent with the old profile.
+    /// After a successful save, keyring entries referenced by the previous profile but no longer
+    /// referenced by the new one (for example after disabling SSH or switching its auth method)
+    /// are deleted best-effort.
+    pub fn save_with_secrets(
+        &self,
+        profile: ConnectionProfile,
+        changes: ProfileSecretChanges,
+    ) -> CoreResult<ConnectionProfile> {
         profile.validate()?;
 
         let previous = self
@@ -270,43 +355,72 @@ impl ProfileService {
             .load_all()?
             .into_iter()
             .find(|existing| existing.id == profile.id);
-        let previous_secret_key = previous
-            .as_ref()
-            .and_then(|existing| existing.auth.secret_key().cloned());
-        let new_secret_key = profile.auth.secret_key().cloned();
 
-        if remove_existing_secret
-            && new_secret.is_none()
+        let mut operations: Vec<(SecretKey, SecretChange)> = Vec::new();
+        if changes.primary != SecretChange::Keep
             && let Some(key) = profile.auth.secret_key()
         {
-            self.secrets.delete(key)?;
+            operations.push((key.clone(), changes.primary.clone()));
         }
-
-        if let Some(secret) = new_secret
-            && let Some(key) = profile.auth.secret_key()
+        if changes.ssh != SecretChange::Keep
+            && let Some(key) = profile.ssh.as_ref().and_then(|ssh| ssh.secret_key())
+            && !operations.iter().any(|(existing, _)| existing == key)
         {
-            self.secrets.set(key, &secret)?;
+            operations.push((key.clone(), changes.ssh.clone()));
         }
 
-        self.store.upsert(profile)?;
-
-        if let Some(previous_key) = previous_secret_key
-            && new_secret_key.as_ref() != Some(&previous_key)
-            && let Err(err) = self.secrets.delete(&previous_key)
-        {
-            // The profile is already persisted; a failed cleanup must not fail the save. A stale
-            // keyring entry is preferable to losing the user's edits.
-            tracing::warn!(
-                error = %err,
-                secret_key = %previous_key,
-                "failed to remove orphaned secret after authentication change"
-            );
+        let mut applied: Vec<AppliedSecretChange> = Vec::with_capacity(operations.len());
+        for (key, change) in &operations {
+            let previous_value = match self.secrets.get(key) {
+                Ok(value) => value,
+                Err(err) => {
+                    rollback_secret_changes(self.secrets.as_ref(), &applied);
+                    return Err(err);
+                }
+            };
+            let outcome = match change {
+                SecretChange::Keep => Ok(()),
+                SecretChange::Set(secret) => self.secrets.set(key, secret),
+                SecretChange::Clear => self.secrets.delete(key),
+            };
+            match outcome {
+                Ok(()) => applied.push(AppliedSecretChange {
+                    key: key.clone(),
+                    previous: previous_value,
+                }),
+                Err(err) => {
+                    rollback_secret_changes(self.secrets.as_ref(), &applied);
+                    return Err(err);
+                }
+            }
         }
 
-        Ok(())
+        if let Err(err) = self.store.upsert(profile.clone()) {
+            rollback_secret_changes(self.secrets.as_ref(), &applied);
+            return Err(err);
+        }
+
+        if let Some(previous) = previous {
+            let new_keys = profile.secret_keys();
+            for old_key in previous.secret_keys() {
+                if !new_keys.contains(&old_key)
+                    && let Err(err) = self.secrets.delete(old_key)
+                {
+                    // The profile is already persisted; a failed cleanup must not fail the save.
+                    // A stale keyring entry is preferable to losing the user's edits.
+                    tracing::warn!(
+                        error = %err,
+                        secret_key = %old_key,
+                        "failed to remove orphaned secret after authentication or SSH change"
+                    );
+                }
+            }
+        }
+
+        Ok(profile)
     }
 
-    /// Removes a profile and its associated secret (if any).
+    /// Removes a profile and its associated secrets (if any).
     pub fn delete(&self, id: Uuid) -> CoreResult<()> {
         let profile = self
             .store
@@ -317,18 +431,37 @@ impl ProfileService {
 
         self.store.remove(id)?;
 
-        if let Some(key) = profile.auth.secret_key() {
-            self.secrets.delete(key)?;
+        let mut first_error = None;
+        for key in profile.secret_keys() {
+            if let Err(err) = self.secrets.delete(key) {
+                if first_error.is_none() {
+                    tracing::warn!(
+                        error = %err,
+                        secret_key = %key,
+                        "failed to delete profile secret"
+                    );
+                    first_error = Some(err);
+                } else {
+                    tracing::warn!(
+                        error = %err,
+                        secret_key = %key,
+                        "failed to delete additional profile secret"
+                    );
+                }
+            }
         }
 
-        Ok(())
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profile::{AuthMethod, Environment, SecretKey, ServiceKind};
+    use crate::profile::{AuthMethod, Environment, SecretKey, ServiceKind, SshAuth, SshTunnel};
     use crate::secrets::InMemorySecretStore;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -702,5 +835,297 @@ mod tests {
         service.save(sample_profile("primary"), None).unwrap();
         assert_eq!(secrets.sets.load(Ordering::SeqCst), 0);
         assert_eq!(secrets.deletes.load(Ordering::SeqCst), 0);
+    }
+
+    fn ssh_profile_with_password(name: &str) -> ConnectionProfile {
+        let mut profile = sample_profile(name);
+        let id = profile.id;
+        profile.ssh = Some(SshTunnel {
+            host: "bastion.internal".to_string(),
+            port: 22,
+            username: "tunnel".to_string(),
+            auth: SshAuth::Password {
+                secret_key: SecretKey::for_ssh_password(id),
+            },
+        });
+        profile
+    }
+
+    struct FailingUpsertStore {
+        existing: Mutex<Vec<ConnectionProfile>>,
+    }
+
+    impl FailingUpsertStore {
+        fn with_existing(profiles: Vec<ConnectionProfile>) -> Self {
+            Self {
+                existing: Mutex::new(profiles),
+            }
+        }
+    }
+
+    impl ProfileStore for FailingUpsertStore {
+        fn load_all(&self) -> CoreResult<Vec<ConnectionProfile>> {
+            Ok(self.existing.lock().unwrap().clone())
+        }
+
+        fn upsert(&self, _profile: ConnectionProfile) -> CoreResult<()> {
+            Err(CoreError::Internal(
+                "simulated profile write failure".to_string(),
+            ))
+        }
+
+        fn remove(&self, _id: Uuid) -> CoreResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn secret_change_debug_always_redacts_values() {
+        let secret = "super-secret-ssh-password";
+        let change = SecretChange::Set(secret.to_string());
+        let debug = format!("{change:?}");
+        assert_eq!(debug, "Set(\"[REDACTED]\")");
+        assert!(!debug.contains(secret), "{debug}");
+        assert_eq!(format!("{:?}", SecretChange::Keep), "Keep");
+        assert_eq!(format!("{:?}", SecretChange::Clear), "Clear");
+
+        let changes = ProfileSecretChanges {
+            primary: SecretChange::Set("db-password".to_string()),
+            ssh: SecretChange::Set(secret.to_string()),
+        };
+        let debug = format!("{changes:?}");
+        assert!(!debug.contains(secret), "{debug}");
+        assert!(!debug.contains("db-password"), "{debug}");
+        assert_eq!(debug.matches("[REDACTED]").count(), 2, "{debug}");
+    }
+
+    #[test]
+    fn save_with_secrets_rolls_back_overwritten_secret_when_upsert_fails() {
+        let profile = ssh_profile_with_password("primary");
+        let same_profile = profile.clone();
+        let store = Arc::new(FailingUpsertStore::with_existing(vec![same_profile]));
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let service = ProfileService::new(store, secrets.clone());
+
+        let primary_key = profile.auth.secret_key().unwrap().clone();
+        let ssh_key = SecretKey::for_ssh_password(profile.id);
+        secrets.set(&primary_key, "old-primary").unwrap();
+        secrets.set(&ssh_key, "old-ssh").unwrap();
+
+        let error = service
+            .save_with_secrets(
+                profile,
+                ProfileSecretChanges {
+                    primary: SecretChange::Set("new-primary".to_string()),
+                    ssh: SecretChange::Set("new-ssh".to_string()),
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(error, CoreError::Internal(_)));
+        assert_eq!(
+            secrets.get(&primary_key).unwrap().as_deref(),
+            Some("old-primary")
+        );
+        assert_eq!(secrets.get(&ssh_key).unwrap().as_deref(), Some("old-ssh"));
+    }
+
+    #[test]
+    fn save_with_secrets_rolls_back_newly_created_secret_when_upsert_fails() {
+        let profile = ssh_profile_with_password("primary");
+        let store = Arc::new(FailingUpsertStore::with_existing(vec![]));
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let service = ProfileService::new(store, secrets.clone());
+
+        let passphrase_key = SecretKey::for_ssh_passphrase(profile.id);
+        let mut updated = profile.clone();
+        updated.ssh = Some(SshTunnel {
+            host: "bastion.internal".to_string(),
+            port: 22,
+            username: "tunnel".to_string(),
+            auth: SshAuth::PrivateKey {
+                path: "/keys/id_ed25519".to_string(),
+                passphrase_secret_key: Some(passphrase_key.clone()),
+            },
+        });
+
+        service
+            .save_with_secrets(
+                updated,
+                ProfileSecretChanges {
+                    primary: SecretChange::Set("new-primary".to_string()),
+                    ssh: SecretChange::Set("new-passphrase".to_string()),
+                },
+            )
+            .unwrap_err();
+
+        assert_eq!(secrets.get(&passphrase_key).unwrap(), None);
+        let primary_key = profile.auth.secret_key().unwrap().clone();
+        assert_eq!(secrets.get(&primary_key).unwrap(), None);
+    }
+
+    #[test]
+    fn save_with_secrets_cleans_up_orphaned_ssh_secrets() {
+        let store = Arc::new(InMemoryProfileStore::new());
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let service = ProfileService::new(store, secrets.clone());
+
+        let profile = ssh_profile_with_password("primary");
+        let primary_key = profile.auth.secret_key().unwrap().clone();
+        let ssh_password_key = SecretKey::for_ssh_password(profile.id);
+
+        service
+            .save_with_secrets(
+                profile.clone(),
+                ProfileSecretChanges {
+                    primary: SecretChange::Set("db-secret".to_string()),
+                    ssh: SecretChange::Set("ssh-secret".to_string()),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            secrets.get(&ssh_password_key).unwrap().as_deref(),
+            Some("ssh-secret")
+        );
+
+        // Disabling SSH removes the orphaned SSH password after a successful save.
+        let mut disabled = profile.clone();
+        disabled.ssh = None;
+        let saved = service
+            .save_with_secrets(disabled, ProfileSecretChanges::default())
+            .unwrap();
+        assert_eq!(saved.ssh, None);
+        assert_eq!(secrets.get(&ssh_password_key).unwrap(), None);
+        assert_eq!(
+            secrets.get(&primary_key).unwrap().as_deref(),
+            Some("db-secret")
+        );
+
+        // Switching Password -> PrivateKey with a passphrase replaces the old SSH secret.
+        service
+            .save_with_secrets(
+                profile.clone(),
+                ProfileSecretChanges {
+                    primary: SecretChange::Keep,
+                    ssh: SecretChange::Set("ssh-secret".to_string()),
+                },
+            )
+            .unwrap();
+        let passphrase_key = SecretKey::for_ssh_passphrase(profile.id);
+        let mut key_profile = profile;
+        key_profile.ssh = Some(SshTunnel {
+            host: "bastion.internal".to_string(),
+            port: 22,
+            username: "tunnel".to_string(),
+            auth: SshAuth::PrivateKey {
+                path: "/keys/id_ed25519".to_string(),
+                passphrase_secret_key: Some(passphrase_key.clone()),
+            },
+        });
+        service
+            .save_with_secrets(
+                key_profile.clone(),
+                ProfileSecretChanges {
+                    primary: SecretChange::Keep,
+                    ssh: SecretChange::Set("passphrase".to_string()),
+                },
+            )
+            .unwrap();
+        assert_eq!(secrets.get(&ssh_password_key).unwrap(), None);
+        assert_eq!(
+            secrets.get(&passphrase_key).unwrap().as_deref(),
+            Some("passphrase")
+        );
+
+        // Clearing the SSH secret removes the stored passphrase.
+        let saved = service
+            .save_with_secrets(
+                key_profile,
+                ProfileSecretChanges {
+                    primary: SecretChange::Keep,
+                    ssh: SecretChange::Clear,
+                },
+            )
+            .unwrap();
+        assert!(saved.ssh.is_some());
+        assert_eq!(secrets.get(&passphrase_key).unwrap(), None);
+    }
+
+    #[test]
+    fn delete_attempts_every_profile_secret_key() {
+        struct RecordingDeleteStore {
+            inner: InMemorySecretStore,
+            fail_key: SecretKey,
+            attempts: Mutex<Vec<SecretKey>>,
+        }
+
+        impl SecretStore for RecordingDeleteStore {
+            fn set(&self, key: &SecretKey, secret: &str) -> CoreResult<()> {
+                self.inner.set(key, secret)
+            }
+
+            fn get(&self, key: &SecretKey) -> CoreResult<Option<String>> {
+                self.inner.get(key)
+            }
+
+            fn delete(&self, key: &SecretKey) -> CoreResult<()> {
+                self.attempts.lock().unwrap().push(key.clone());
+                if key == &self.fail_key {
+                    return Err(CoreError::Secret("keyring busy".to_string()));
+                }
+                self.inner.delete(key)
+            }
+        }
+
+        let profile = ssh_profile_with_password("primary");
+        let primary_key = profile.auth.secret_key().unwrap().clone();
+        let ssh_key = SecretKey::for_ssh_password(profile.id);
+        let secrets = Arc::new(RecordingDeleteStore {
+            inner: InMemorySecretStore::new(),
+            fail_key: primary_key.clone(),
+            attempts: Mutex::new(Vec::new()),
+        });
+        secrets.set(&primary_key, "db").unwrap();
+        secrets.set(&ssh_key, "ssh").unwrap();
+
+        let profile_store = Arc::new(InMemoryProfileStore::new());
+        let service = ProfileService::new(profile_store.clone(), secrets.clone());
+        service.save(profile.clone(), None).unwrap();
+
+        let error = service.delete(profile.id).unwrap_err();
+        assert!(matches!(error, CoreError::Secret(_)));
+        assert!(service.list().unwrap().is_empty());
+
+        let attempts = secrets.attempts.lock().unwrap().clone();
+        assert_eq!(attempts.len(), 2, "{attempts:?}");
+        assert!(attempts.contains(&primary_key));
+        assert!(attempts.contains(&ssh_key));
+        assert_eq!(
+            secrets.inner.get(&ssh_key).unwrap(),
+            None,
+            "the remaining secret key must still be deleted after the first failure"
+        );
+    }
+
+    #[test]
+    fn delete_removes_primary_and_ssh_secrets() {
+        let profile = ssh_profile_with_password("primary");
+        let id = profile.id;
+        let primary_key = profile.auth.secret_key().unwrap().clone();
+        let ssh_key = SecretKey::for_ssh_password(id);
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let service = ProfileService::new(Arc::new(InMemoryProfileStore::new()), secrets.clone());
+        service
+            .save_with_secrets(
+                profile,
+                ProfileSecretChanges {
+                    primary: SecretChange::Set("db".to_string()),
+                    ssh: SecretChange::Set("ssh".to_string()),
+                },
+            )
+            .unwrap();
+
+        service.delete(id).unwrap();
+        assert_eq!(secrets.get(&primary_key).unwrap(), None);
+        assert_eq!(secrets.get(&ssh_key).unwrap(), None);
     }
 }

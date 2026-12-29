@@ -3,6 +3,7 @@
 use uuid::Uuid;
 
 use crate::profile::ServiceKind;
+use crate::ssh::{SshHostKey, SshStage};
 
 /// Errors raised by `kestrel-core` and by provider implementations.
 ///
@@ -93,6 +94,31 @@ pub enum CoreError {
     #[error("operation timed out")]
     Timeout,
 
+    /// The SSH bastion presented a host key that is not yet trusted.
+    ///
+    /// The display text deliberately omits the bastion hostname so error messages surfaced to
+    /// Kestrel Copilot never reveal SSH infrastructure details.
+    #[error("SSH host key is not trusted; connect from the explorer to verify the host key")]
+    SshHostKeyUnknown(Box<SshHostKey>),
+
+    /// The SSH bastion presented a different host key than the trusted entry.
+    #[error("SSH host key changed (recorded in {file}:{line}); connection refused")]
+    SshHostKeyChanged {
+        /// Known-hosts file containing the conflicting entry.
+        file: String,
+        /// One-based line number of the conflicting entry.
+        line: usize,
+    },
+
+    /// An SSH tunnel failure at a specific stage.
+    #[error("SSH {stage} failed: {message}")]
+    Ssh {
+        /// Lifecycle stage that failed.
+        stage: SshStage,
+        /// Human readable failure description without secret material.
+        message: String,
+    },
+
     /// Unexpected invariant violation.
     #[error("internal error: {0}")]
     Internal(String),
@@ -129,5 +155,42 @@ mod tests {
             .unwrap_err()
             .into();
         assert!(matches!(err, CoreError::Serde(_)));
+    }
+
+    #[test]
+    fn ssh_host_key_unknown_display_omits_the_bastion_hostname() {
+        let err = CoreError::SshHostKeyUnknown(Box::new(SshHostKey {
+            host: "bastion.secret.example".to_string(),
+            port: 22,
+            algorithm: "ssh-ed25519".to_string(),
+            fingerprint_sha256: "SHA256:abc".to_string(),
+            public_key_openssh: "ssh-ed25519 AAAA".to_string(),
+        }));
+        let message = err.to_string();
+        assert!(!message.contains("bastion"), "{message}");
+        assert!(!message.contains("secret.example"), "{message}");
+        assert!(message.contains("not trusted"), "{message}");
+    }
+
+    #[test]
+    fn ssh_error_display_includes_stage_and_message() {
+        let err = CoreError::Ssh {
+            stage: SshStage::Auth,
+            message: "authentication failed".to_string(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "SSH authentication failed: authentication failed"
+        );
+    }
+
+    #[test]
+    fn ssh_host_key_changed_display_includes_file_and_line() {
+        let err = CoreError::SshHostKeyChanged {
+            file: "/tmp/known_hosts".to_string(),
+            line: 7,
+        };
+        let message = err.to_string();
+        assert!(message.contains("/tmp/known_hosts:7"), "{message}");
     }
 }
